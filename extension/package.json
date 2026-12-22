@@ -1,0 +1,7 @@
+{
+  "name": "homework-compass-extension",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "课业罗盘浏览器扩展（Chrome / Edge Manifest V3）"
+}

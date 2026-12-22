@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <title>课业罗盘</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="pop">
+    <header class="pop-head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="22" height="22" fill="none">
+            <circle cx="24" cy="24" r="15.5" stroke="#FFF7E6" stroke-width="3.4"/>
+            <path d="M24 11.5 L28.6 24 L19.4 24 Z" fill="#FFD9C7"/>
+            <path d="M24 36.5 L28.6 24 L19.4 24 Z" fill="#F3C56B"/>
+            <circle cx="24" cy="24" r="2.6" fill="#FFF7E6"/>
+          </svg>
+        </span>
+        <div class="brand-text"><strong>课业罗盘</strong><span>Homework Compass</span></div>
+      </div>
+      <button id="syncBtn" class="icon-btn" type="button" title="立即同步两平台" aria-label="立即同步两平台">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>
+      </button>
+    </header>
+
+    <section class="pop-hero">
+      <div class="pop-ring">
+        <svg viewBox="0 0 84 84" aria-hidden="true">
+          <defs><linearGradient id="popGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f8067"/><stop offset=".58" stop-color="#57b896"/><stop offset="1" stop-color="#e3ae4a"/></linearGradient></defs>
+          <circle cx="42" cy="42" r="34" fill="none" stroke="var(--track)" stroke-width="8"/>
+          <circle id="ringFill" cx="42" cy="42" r="34" fill="none" stroke="url(#popGrad)" stroke-width="8" stroke-linecap="round" stroke-dasharray="213.6" stroke-dashoffset="213.6" transform="rotate(-90 42 42)"/>
+        </svg>
+        <b id="ringPct">--</b>
+      </div>
+      <div class="hero-text">
+        <p class="hello" id="hello">同学，你好</p>
+        <h1><b id="doneNum">--</b><span> / <span id="totalNum">--</span> 项官方任务已完成</span></h1>
+        <p class="pending-line" id="pendingLine">正在读取本地数据…</p>
+      </div>
+    </section>
+
+    <div id="syncLine" class="sync-line" hidden></div>
+
+    <section class="pop-todos">
+      <div class="sec-head">
+        <span>优先待办</span>
+        <button type="button" id="allLink" class="link-btn">查看全部 →</button>
+      </div>
+      <div id="todoList" class="pop-list"></div>
+    </section>
+
+    <section class="pop-platforms" id="platforms"></section>
+
+    <footer class="pop-foot">
+      <button type="button" id="openDash" class="btn btn-primary">打开看板</button>
+      <button type="button" id="openSettings" class="btn btn-ghost">设置</button>
+    </footer>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

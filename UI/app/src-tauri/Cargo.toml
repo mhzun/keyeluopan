@@ -1,0 +1,34 @@
+[package]
+name = "homework-compass-app"
+version = "0.2.4"
+description = "Homework Compass - Yuketang & Chaoxing homework dashboard (Tauri 2 backend)"
+edition = "2021"
+
+[lib]
+name = "homework_compass_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "brotli", "charset", "http2"] }
+cookie = "0.18"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+base64 = "0.23"
+regex = "1"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["time", "sync", "rt", "macros"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

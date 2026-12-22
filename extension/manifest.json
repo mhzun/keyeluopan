@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "课业罗盘 · Homework Compass",
+  "short_name": "课业罗盘",
+  "version": "1.1.0",
+  "description": "聚合雨课堂与超星学习通的作业、讨论、公告、章节进度与待办，一屏看清今天该做什么。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "课业罗盘",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "dashboard/dashboard.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": ["storage", "tabs", "scripting", "alarms", "notifications"],
+  "host_permissions": ["*://*.yuketang.cn/*", "*://*.chaoxing.com/*"]
+}

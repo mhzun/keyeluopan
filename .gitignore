@@ -1,0 +1,32 @@
+# ===== 依赖与构建产物 =====
+node_modules/
+dist/
+*.log
+
+# ===== Rust / Tauri 构建产物 =====
+UI/app/src-tauri/target/
+UI/app/src-tauri/gen/
+
+# ===== 敏感数据（切勿提交：含真实姓名 / 学号 / 学校 / 班级 / 课程）=====
+homework-data.json
+作业清单.md
+获取方法.md
+APP*.md
+UI_BUG_*.md
+.workbuddy-ai/
+tools/sanitize-extra.json
+# 根级工作副本；仓库正式收录的是 docs/沙箱运行说明.md
+/沙箱运行说明.md
+
+# ===== 上游参考代码（非本项目组成部分；App 使用 src/components/liquid-glass 本地副本）=====
+UI/liquid-glass-main/
+
+# ===== 预览截图（可能含真实数据）=====
+UI/preview/
+
+# ===== 系统 / 编辑器 =====
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
