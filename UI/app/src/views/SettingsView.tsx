@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import {
   CheckmarkCircle02Icon,
@@ -17,7 +17,7 @@ import { Switch } from '@/components/liquid-glass/controls/Switch';
 import { createConfirm, GlassDialog, GlassDialogClose, GlassDialogContent, GlassDialogDescription, GlassDialogFooter, GlassDialogIcon, GlassDialogTitle } from '@/components/liquid-glass/glass-dialog';
 import { GlassAccordion, GlassAccordionContent, GlassAccordionItem, GlassAccordionTrigger } from '@/components/liquid-glass/glass-accordion';
 import { PlatformMark } from '@/ui/Brand';
-import { useApp, type ThemePref } from '@/lib/app-context';
+import { useApp, isTauriRuntime, type ThemePref } from '@/lib/app-context';
 import { compressImage, putBackground, clearBackground } from '@/lib/background';
 import { fmtFull, fmtShort, sourceShort } from '@/lib/format';
 
@@ -62,6 +62,34 @@ export function SettingsView() {
   const { state, stats, updateSettings, resetSeed, exportJson, exportCsv, openLogin, appVersion, checkForUpdate, checkingUpdate } = useApp();
   const s = { ...state.settings };
   const [ask] = useState(() => createConfirm());
+  // 系统开机自启状态（仅 Tauri 运行时可查；浏览器模式保持 null，面板不显示）
+  const [autostart, setAutostartState] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    (async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const v = await invoke<boolean>('get_autostart');
+        if (alive) setAutostartState(!!v);
+      } catch {
+        /* 查询失败时不显示自启面板，不影响其他设置 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const onAutostart = async (v: boolean) => {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('set_autostart', { enabled: v });
+      setAutostartState(v);
+    } catch {
+      /* 注册失败时静默，开关保持原状 */
+    }
+  };
   const leadDays = Math.max(1, Math.min(7, Math.round((Number(s.deadlineLeadHours) || 72) / 24)));
   const srcYt = state.sources?.yuketang || {};
   const srcCx = state.sources?.chaoxing || {};
@@ -177,6 +205,43 @@ export function SettingsView() {
               {state.attemptedAt ? <p>最近一次尝试同步：{fmtFull(state.attemptedAt)}</p> : null}
             </div>
           </section>
+
+          {/* 后台与自启（仅桌面端） */}
+          {isTauriRuntime() ? (
+            <section className="panel" style={{ '--i': 1 } as CSSProperties}>
+              <div className="panel-head">
+                <div>
+                  <h3 className="panel-title">
+                    <span className="title-dot" />
+                    后台与自启
+                  </h3>
+                  <p className="panel-sub">
+                    关闭窗口后应用仍在系统托盘运行，截止提醒与自动同步不中断；右键托盘图标可打开或退出
+                  </p>
+                </div>
+              </div>
+              <div className="setting-switch-row">
+                <Switch
+                  label="开机自启"
+                  description="登录系统后自动在后台运行课业罗盘"
+                  checked={autostart === true}
+                  onChange={onAutostart}
+                  color="#4fbf98"
+                />
+              </div>
+              {autostart === true ? (
+                <div className="setting-switch-row" style={{ paddingLeft: 20 }}>
+                  <Switch
+                    label="自启时显示主界面"
+                    description="关闭后开机只在托盘后台运行，不弹出窗口"
+                    checked={s.autostartShowWindow !== false}
+                    onChange={(v) => updateSettings({ autostartShowWindow: v })}
+                    color="#4fbf98"
+                  />
+                </div>
+              ) : null}
+            </section>
+          ) : null}
 
           {/* 外观 */}
           <section className="panel" style={{ '--i': 1 } as CSSProperties}>

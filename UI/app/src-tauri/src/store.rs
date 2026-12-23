@@ -26,6 +26,7 @@ fn default_settings() -> Value {
         "dailyDigest": true,
         "digestTime": "20:00",
         "theme": "dark",
+        "autostartShowWindow": true,
     })
 }
 

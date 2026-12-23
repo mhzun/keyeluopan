@@ -7,6 +7,7 @@ mod model;
 mod remind;
 mod store;
 mod sync;
+mod tray;
 mod update;
 mod util;
 mod webview_spike;
@@ -197,6 +198,26 @@ fn badge_count(state: tauri::State<'_, Ctx>) -> Value {
     json!({ "count": remind::badge_count(&state.inner()) })
 }
 
+/// 查询系统「开机自启」是否已注册（Windows 为登录时 Run 项）。
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+/// 注册 / 注销开机自启。自启启动带 --bg 参数，是否显示界面由设置 autostartShowWindow 决定。
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let m = app.autolaunch();
+    if enabled {
+        m.enable().map_err(|e| e.to_string())?;
+    } else {
+        m.disable().map_err(|e| e.to_string())?;
+    }
+    m.is_enabled().map_err(|e| e.to_string())
+}
+
 /// 导入扩展导出的 JSON（支持 {state:...} 包装或裸 state），覆盖落库并返回新 state。
 #[tauri::command]
 fn import_state(state: tauri::State<'_, Ctx>, data: Value) -> Result<Value, String> {
@@ -256,14 +277,24 @@ fn open_url(url: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // 已有实例在运行、又一个实例被启动：把现有窗口拉到前台（取消最小化 + 聚焦）
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            // 已有实例在运行、又一个实例被启动：把主窗口拉到前台（若窗口已销毁则重建）
+            tray::show_main_window(app);
         }))
         .plugin(tauri_plugin_notification::init())
+        .plugin(
+            // 开机自启：自启启动时带 --bg 参数，启动时据此 + 设置决定显示界面还是只留托盘后台
+            tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                Some(vec!["--bg"]),
+            ),
+        )
+        .on_window_event(|window, event| {
+            // 关窗 = 收进托盘：销毁窗口释放 WebView 内存，后端（通知 / 定时同步）继续运行
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.destroy();
+            }
+        })
         .on_page_load(|webview, _payload| {
             // 把页面内的 window.open 劫持为「用系统浏览器打开」，修复 Tauri 默认拦截新窗口导致的“点了没反应”。
             let _ = webview.eval(OPEN_URL_OVERRIDE_JS);
@@ -276,6 +307,17 @@ pub fn run() {
                 let d = store::default_state();
                 let _ = store::save_state(&state_path, &d);
             }
+            // 自启启动（--bg）按设置决定：显示界面 or 只留托盘微后端；普通启动一律显示
+            let bg_launch = std::env::args().any(|a| a == "--bg");
+            let show_window = if !bg_launch {
+                true
+            } else {
+                store::load_state(&state_path)
+                    .get("settings")
+                    .and_then(|s| s.get("autostartShowWindow"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true)
+            };
             let spike_dir = dir.clone();
             let ctx = Ctx {
                 state_path,
@@ -288,6 +330,17 @@ pub fn run() {
             };
             app.manage(ctx);
             remind::start_scheduler(app.handle().clone());
+            // 系统托盘：关窗不退出，通知 / 定时同步 / 角标照常工作
+            tray::build_tray(app)?;
+            if show_window {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            } else if let Some(w) = app.get_webview_window("main") {
+                // 自启且选择「不显示界面」：销毁窗口只留微后端；托盘打开时再重建界面
+                let _ = w.destroy();
+            }
             // spike：数据目录里有 spike.flag 时跑一次 WebView 可行性验证
             if spike_dir.join("spike.flag").exists() {
                 let handle = app.handle().clone();
@@ -319,6 +372,8 @@ pub fn run() {
             check_update,
             download_update,
             apply_update,
+            get_autostart,
+            set_autostart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

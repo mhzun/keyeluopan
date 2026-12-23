@@ -30,6 +30,7 @@ const DEFAULT_SETTINGS = {
   background: null as null | { type: 'image' | 'color'; value: string },
   backgroundImage: false,
   backgroundDim: 45,
+  autostartShowWindow: true,
 };
 
 export type UIState = {
@@ -104,7 +105,7 @@ function normalizeState(raw: any, fallbackTheme: ThemePref = 'dark') {
   };
 }
 
-function isTauriRuntime() {
+export function isTauriRuntime() {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
