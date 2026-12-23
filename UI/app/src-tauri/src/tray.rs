@@ -1,6 +1,8 @@
 // 课业罗盘 · 系统托盘后台：关窗不退出，通知 / 定时同步 / 角标照常工作。
 // 窗口收进托盘时直接销毁 WebView 只留微后端省内存；再次打开时重建界面（前端会重新拉取最新 state）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::utils::config::Color;
@@ -9,9 +11,16 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use crate::sync;
 use crate::Ctx;
 
+/// 重建进行中标志：防止短时间内两个 Click 事件（双击 / 鼠标微动开关弹跳）并发 spawn 两个重建线程。
+/// Tauri 同 label 检查（prepare_window）与实际注册（attach_window）在时间上分离，
+/// 两个并发 build 都能通过检查、各建一个 "main" 窗口（第二个在 manager 里覆盖第一个，
+/// 第一个变成无法管理的幽灵窗口）。
+static REBUILDING: AtomicBool = AtomicBool::new(false);
+
 /// 打开主窗口：存在则显示并聚焦；已被销毁（后台省内存模式）则在独立线程重建。
 /// Windows 上在事件处理函数里同步创建 WebView 会死锁（WebView2 已知问题），
 /// 所以重建必须丢到独立线程执行；显示已有窗口则无此限制。
+/// 并发调用经 CAS 串行化：同一时刻只允许一个重建线程。
 pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -19,17 +28,30 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
+    // CAS 抢占重建权：并发调用直接返回（第一个正在重建）
+    if REBUILDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     let app2 = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = WebviewWindowBuilder::new(&app2, "main", WebviewUrl::App("index.html".into()))
+        // 双检：窗口可能已由其它路径（如 single_instance 回调）创建
+        if app2.get_webview_window("main").is_some() {
+            REBUILDING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let result = WebviewWindowBuilder::new(&app2, "main", WebviewUrl::App("index.html".into()))
             .title("课业罗盘")
             .inner_size(1280.0, 860.0)
             .min_inner_size(900.0, 600.0)
             .resizable(true)
             .center()
             .background_color(Color(0x0f, 0x18, 0x15, 0xff))
-            .build()
-        {
+            .build();
+        REBUILDING.store(false, Ordering::SeqCst);
+        if let Err(e) = result {
             eprintln!("failed to rebuild main window: {e}");
         }
     });
