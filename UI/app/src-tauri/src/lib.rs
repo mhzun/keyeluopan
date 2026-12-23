@@ -375,8 +375,24 @@ pub fn run() {
             get_autostart,
             set_autostart,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Windows 上最后一个窗口被销毁时（关窗收进托盘），tao 会触发 ExitRequested(code: None)。
+            // 这里拦截它保住进程，让托盘 / 通知 / 定时同步微后端继续运行。
+            // 不受影响的退出路径：
+            // - 托盘「退出」走 app.exit(0)，code 为 Some，不拦截；
+            // - 更新重启走 app.restart()，code 为 Some(RESTART_EXIT_CODE)，不拦截；
+            // - 系统关机 / 注销走 tao 的 WM_ENDSESSION → 直接 process::exit(0)，不经过此事件，不会卡关机。
+            if let tauri::RunEvent::ExitRequested {
+                code: None,
+                api,
+                ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
