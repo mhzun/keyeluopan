@@ -227,7 +227,7 @@ export function SettingsView() {
               <div className="digest-row">
                 <div>
                   <b>自定义背景</b>
-                  <p className="setting-hint">图片压到最长边 2560 存本机 IndexedDB；玻璃会折射它（Tessara 同款做法，不卡）</p>
+                  <p className="setting-hint">背景图片只保存在这台电脑上，不会上传；界面会以毛玻璃效果呈现它</p>
                 </div>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <label className="row-ghost" style={{ cursor: 'pointer' }}>
@@ -301,7 +301,7 @@ export function SettingsView() {
                   <span className="title-dot" />
                   账号与平台连接
                 </h3>
-                <p className="panel-sub">登录态由 App 自持并落盘，重启电脑后依然在线</p>
+                <p className="panel-sub">登录状态由 App 保存在本机，重启电脑后依然在线</p>
               </div>
               <span className="local-badge">
                 <HugeiconsIcon icon={Shield01Icon} />
@@ -405,13 +405,13 @@ export function SettingsView() {
             ) : null}
           </section>
 
-          {/* 判定口径 */}
+          {/* 完成判定 */}
           <section className="panel rules-panel" style={{ '--i': 3 } as CSSProperties}>
             <div className="panel-head">
               <div>
                 <h3 className="panel-title">
                   <span className="title-dot" />
-                  判定口径与数据说明
+                  完成判定与数据说明
                 </h3>
                 <p className="panel-sub">与浏览器扩展保持同一套完成判定规则</p>
               </div>

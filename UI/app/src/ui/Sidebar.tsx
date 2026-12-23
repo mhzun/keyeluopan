@@ -3,7 +3,7 @@ import { HugeiconsIcon } from '@hugeicons/react';
 import { Book02Icon, ChevronRightIcon, Comment01Icon, Home01Icon, Settings02Icon, Shield01Icon, Task01Icon } from '@hugeicons/core-free-icons';
 import { BrandMark, PlatformMark } from '@/ui/Brand';
 import { useApp, type ViewId } from '@/lib/app-context';
-import { fmtShort, sourceShort } from '@/lib/format';
+import { fmtShort, sourceShort, truncate } from '@/lib/format';
 
 const NAV: { id: ViewId; label: string; icon: any }[] = [
   { id: 'overview', label: '总览', icon: Home01Icon },
@@ -14,7 +14,7 @@ const NAV: { id: ViewId; label: string; icon: any }[] = [
 ];
 
 export function Sidebar() {
-  const { state, stats, view, setView, syncBusy, openLogin } = useApp();
+  const { state, stats, view, setView, syncBusy, syncLive, openLogin } = useApp();
   const activeIndex = Math.max(0, NAV.findIndex((n) => n.id === view));
   const srcYt = state.sources?.yuketang || {};
   const srcCx = state.sources?.chaoxing || {};
@@ -27,7 +27,20 @@ export function Sidebar() {
   if (running) {
     tone = 'running';
     title = '正在同步…';
-    desc = state.syncStatus?.message || '正在读取两平台最新数据';
+    // 实时进度：后端每抓完一门课就推一次事件，这里拼成「雨课堂 5/16 · 课程名」
+    const parts: string[] = [];
+    for (const p of ['yuketang', 'chaoxing'] as const) {
+      const lp = syncLive[p];
+      if (!lp || lp.phase === 'done' || lp.total <= 0) continue;
+      const name = p === 'yuketang' ? '雨课堂' : '学习通';
+      if (lp.phase === 'ann') {
+        parts.push(`${name} 公告 ${lp.done}/${lp.total}`);
+      } else {
+        const tail = lp.course ? ` · ${truncate(lp.course, 10)}` : '';
+        parts.push(`${name} ${lp.done}/${lp.total}${tail}`);
+      }
+    }
+    desc = parts.length ? parts.join('；') : '正在读取平台最新数据…';
   } else if (statuses.includes('login_required')) {
     tone = 'warn';
     title = '需要重新登录';

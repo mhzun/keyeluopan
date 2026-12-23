@@ -39,6 +39,9 @@ export type UIState = {
   courseFilter: 'all' | 'yuketang' | 'chaoxing';
 };
 
+/** 同步过程中某平台的实时进度（后端 sync-progress 事件推送，phase：start/course/ann/done） */
+export type SyncLiveProgress = { done: number; total: number; course: string; phase: string };
+
 type AppContextValue = {
   ready: boolean;
   state: any;
@@ -51,6 +54,7 @@ type AppContextValue = {
   updateSettings: (patch: Record<string, unknown>) => void;
   runSync: (platform?: 'yuketang' | 'chaoxing') => Promise<void>;
   syncBusy: boolean;
+  syncLive: Record<string, SyncLiveProgress>;
   ignoreTodo: (key: string, restore?: boolean) => void;
   resetSeed: () => void;
   exportJson: () => void;
@@ -139,6 +143,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [view, setViewState] = useState<ViewId>(() => viewFromHash());
   const [ui, setUiState] = useState<UIState>({ query: '', platform: 'all', todoTab: 'official', courseFilter: 'all' });
   const [syncBusy, setSyncBusy] = useState(false);
+  const [syncLive, setSyncLive] = useState<Record<string, SyncLiveProgress>>({});
   const [drawerCourseId, setDrawerCourseId] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginPlatform, setLoginPlatform] = useState<'yuketang' | 'chaoxing'>('yuketang');
@@ -317,23 +322,49 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (syncRef.current) return;
       syncRef.current = true;
       setSyncBusy(true);
+      setSyncLive({});
       const targets: ('yuketang' | 'chaoxing')[] = platform ? [platform] : ['yuketang', 'chaoxing'];
       let handled = false;
       if (isTauriRuntime()) {
-        const res = await tauriInvoke<any>('sync_platform', { platforms: targets });
-        if (res && res.ok && res.results) {
-          const now = Date.now();
-          // 同步后重新拉取后端 state，否则界面仍显示同步前的旧平台数据
-          const fresh = await tauriInvoke<any>('get_state');
-          const base = fresh && fresh.platforms?.yuketang?.courses?.length ? fresh : stateRef.current;
-          const next = { ...base, syncedAt: now, attemptedAt: now, sources: { ...base.sources } };
-          for (const p of targets) {
-            next.sources[p] = { status: 'ok', at: now, message: '已同步', warnings: [] };
+        // 订阅同步进度：侧边栏实时显示「x/y 门」，用户不必干等全部抓完
+        let unListen: (() => void) | null = null;
+        try {
+          const ev = await import('@tauri-apps/api/event');
+          unListen = await ev.listen<any>('sync-progress', (e) => {
+            const p = e?.payload;
+            if (!p || typeof p.platform !== 'string') return;
+            setSyncLive((prev) => ({
+              ...prev,
+              [p.platform as string]: {
+                done: Number(p.done) || 0,
+                total: Number(p.total) || 0,
+                course: typeof p.course === 'string' ? p.course : '',
+                phase: typeof p.phase === 'string' ? p.phase : 'course',
+              },
+            }));
+          });
+        } catch {
+          /* 事件通道不可用时静默降级为等同步完成 */
+        }
+        try {
+          const res = await tauriInvoke<any>('sync_platform', { platforms: targets });
+          if (res && res.ok && res.results) {
+            const now = Date.now();
+            // 同步后重新拉取后端 state，否则界面仍显示同步前的旧平台数据
+            const fresh = await tauriInvoke<any>('get_state');
+            const base = fresh && fresh.platforms?.yuketang?.courses?.length ? fresh : stateRef.current;
+            const next = { ...base, syncedAt: now, attemptedAt: now, sources: { ...base.sources } };
+            for (const p of targets) {
+              next.sources[p] = { status: 'ok', at: now, message: '已同步', warnings: [] };
+            }
+            commit(next);
+            const parts = targets.map((p) => `${PLATFORM_LABEL[p]} ${res.results[p]?.courses ?? 0} 门课程`);
+            toast.success('同步完成', { description: parts.join(' · ') });
+            handled = true;
           }
-          commit(next);
-          const parts = targets.map((p) => `${PLATFORM_LABEL[p]} ${res.results[p]?.courses ?? 0} 门课程`);
-          toast.success('同步完成', { description: parts.join(' · ') });
-          handled = true;
+        } finally {
+          if (unListen) unListen();
+          setSyncLive({});
         }
       }
       if (!handled) {
@@ -462,6 +493,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateSettings,
     runSync,
     syncBusy,
+    syncLive,
     ignoreTodo,
     resetSeed,
     exportJson,

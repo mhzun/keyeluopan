@@ -5,9 +5,29 @@ use crate::model;
 use crate::util::now_ms;
 use crate::{Ctx, Platform};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tauri::Emitter;
 
 const DEFAULT_DEADLINE_MS: i64 = 1801411199000;
+
+/// 同一平台内并发抓取的课程数（过高可能被平台限流，过低则慢；4 路是速度与稳定的平衡点）
+const COURSE_CONCURRENCY: usize = 4;
+
+/// 发同步进度事件：前端侧边栏据此实时显示「某平台 x/y 门」，用户不必干等全部抓完。
+fn emit_sync_progress(ctx: &Ctx, platform: &str, label: &str, phase: &str, done: usize, total: usize, course: &str) {
+    let _ = ctx.app.emit(
+        "sync-progress",
+        json!({
+            "platform": platform,
+            "label": label,
+            "phase": phase,
+            "done": done,
+            "total": total,
+            "course": course,
+        }),
+    );
+}
 
 pub struct CollectOutcome {
     pub account: Value,
@@ -203,6 +223,7 @@ fn clean_name(s: &str) -> String {
         .to_string()
 }
 
+#[derive(Clone)]
 struct YtMe {
     name: String,
     number: String,
@@ -314,11 +335,29 @@ pub async fn collect_yuketang(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         }
     }
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut comment_uid: Option<i64> = None;
-    let mut courses: Vec<Value> = Vec::new();
+    let total = list.len();
+    emit_sync_progress(ctx, "yuketang", "雨课堂", "start", 0, total, "");
 
-    for item in &list {
+    // 我的评论 uid：并发任务共享，只探测一次（短临界区，绝不持锁跨 await）
+    let comment_uid: Arc<std::sync::Mutex<Option<i64>>> = Arc::new(std::sync::Mutex::new(None));
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let sem = Arc::new(tokio::sync::Semaphore::new(COURSE_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, item) in list.iter().enumerate() {
+        let ctx2 = ctx.clone();
+        let item = item.clone();
+        let uv2 = uv.clone();
+        let me2 = me.clone();
+        let cu = comment_uid.clone();
+        let dc = done_count.clone();
+        let sm = sem.clone();
+        set.spawn(async move {
+            let _permit = sm.acquire().await.expect("同步信号量");
+            let ctx = &ctx2;
+            let item = &item;
+            let uv = &uv2;
+            let me = &me2;
+            let mut warnings: Vec<String> = Vec::new();
         let cid_v = gv(item, "classroom_id");
         let cid = model::vstr(&cid_v);
         let course_url = format!(
@@ -549,9 +588,16 @@ pub async fn collect_yuketang(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
             }
             for t in &topics {
                 let tid = model::vstr(&gv(t, "id"));
-                if comment_uid.is_none() && !tid.is_empty() {
-                    comment_uid = yt_find_comment_uid(ctx, &uv, &cid, &tid, &me).await;
+                if !tid.is_empty() && cu.lock().map(|g| g.is_none()).unwrap_or(false) {
+                    if let Some(uid) = yt_find_comment_uid(ctx, &uv, &cid, &tid, &me).await {
+                        if let Ok(mut g) = cu.lock() {
+                            if g.is_none() {
+                                *g = Some(uid);
+                            }
+                        }
+                    }
                 }
+                let comment_uid = cu.lock().map(|g| *g).unwrap_or(None);
                 let mut my_comments: Vec<Value> = Vec::new();
                 let mut fetched = 0i64;
                 let mut reported = ji(t, "commented").unwrap_or(0);
@@ -610,15 +656,49 @@ pub async fn collect_yuketang(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         }
         course.insert("discussions".into(), json!(discussions));
 
-        courses.push(Value::Object(course));
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let course_val = Value::Object(course);
+        let n = dc.fetch_add(1, Ordering::SeqCst) + 1;
+        emit_sync_progress(ctx, "yuketang", "雨课堂", "course", n, total, &js(&course_val, "name"));
+        (idx, course_val, warnings)
+        });
     }
 
-    // 公告
-    for course in courses.iter_mut() {
-        let cid = js(course, "courseId");
-        let discuss_url = js(course, "discussUrl");
-        let course_name = js(course, "name");
+    // 归并并发结果（保持课程列表原顺序）
+    let mut warnings: Vec<String> = Vec::new();
+    let mut collected: Vec<(usize, Value, Vec<String>)> = Vec::new();
+    while let Some(j) = set.join_next().await {
+        match j {
+            Ok(t) => collected.push(t),
+            Err(e) => warnings.push(format!("雨课堂课程采集任务异常：{}", e)),
+        }
+    }
+    collected.sort_by_key(|(i, _, _)| *i);
+    let mut courses: Vec<Value> = Vec::with_capacity(collected.len());
+    for (_, c, w) in collected {
+        warnings.extend(w);
+        courses.push(c);
+    }
+
+    // 公告：第二轮并发抓取（此时 comment_uid 基本已确定，已读判定口径与旧版一致）
+    let cu_final = comment_uid.lock().map(|g| *g).unwrap_or(None);
+    let ann_done = Arc::new(AtomicUsize::new(0));
+    let ann_sem = Arc::new(tokio::sync::Semaphore::new(COURSE_CONCURRENCY));
+    let ann_total = courses.len();
+    let mut aset = tokio::task::JoinSet::new();
+    for (idx, course) in courses.into_iter().enumerate() {
+        let ctx2 = ctx.clone();
+        let uv3 = uv.clone();
+        let ad = ann_done.clone();
+        let asm = ann_sem.clone();
+        aset.spawn(async move {
+            let _permit = asm.acquire().await.expect("同步信号量");
+            let ctx = &ctx2;
+            let uv = &uv3;
+            let mut course = course;
+            let mut warnings: Vec<String> = Vec::new();
+        let cid = js(&course, "courseId");
+        let discuss_url = js(&course, "discussUrl");
+        let course_name = js(&course, "name");
         let mut anns: Vec<Value> = Vec::new();
         let mut offset = 0i64;
         let mut failed = false;
@@ -660,7 +740,7 @@ pub async fn collect_yuketang(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
                             .and_then(|r| r.as_array())
                             .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
                             .unwrap_or_default();
-                        let read = comment_uid.map(|cu| read_users.contains(&cu));
+                        let read = cu_final.map(|cu| read_users.contains(&cu));
                         let mut attachments: Vec<Value> = Vec::new();
                         if let Some(list) = content.get("accessory_list").and_then(|x| x.as_array()) {
                             for f in list {
@@ -711,12 +791,33 @@ pub async fn collect_yuketang(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         }
         let _ = failed;
         course.as_object_mut().map(|o| o.insert("announcements".into(), json!(anns)));
+        let n = ad.fetch_add(1, Ordering::SeqCst) + 1;
+        let cname = js(&course, "name");
+        emit_sync_progress(ctx, "yuketang", "雨课堂", "ann", n, ann_total, &cname);
+        (idx, course, warnings)
+        });
     }
+
+    // 归并公告结果
+    let mut ann_collected: Vec<(usize, Value, Vec<String>)> = Vec::new();
+    while let Some(j) = aset.join_next().await {
+        match j {
+            Ok(t) => ann_collected.push(t),
+            Err(e) => warnings.push(format!("雨课堂公告采集任务异常：{}", e)),
+        }
+    }
+    ann_collected.sort_by_key(|(i, _, _)| *i);
+    let mut courses: Vec<Value> = Vec::with_capacity(ann_collected.len());
+    for (_, c, w) in ann_collected {
+        warnings.extend(w);
+        courses.push(c);
+    }
+    emit_sync_progress(ctx, "yuketang", "雨课堂", "done", total, total, "");
 
     Ok(CollectOutcome {
         account: json!({
             "userId": my_user_id.map(|x| json!(x)).unwrap_or(Value::Null),
-            "commentUserId": comment_uid.map(|x| json!(x)).unwrap_or(Value::Null),
+            "commentUserId": comment_uid.lock().map(|g| *g).unwrap_or(None).map(|x| json!(x)).unwrap_or(Value::Null),
             "universityId": uv.parse::<i64>().unwrap_or(0),
             "name": me.name,
             "schoolNumber": me.number,
@@ -822,14 +923,40 @@ pub async fn collect_chaoxing(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         hrefs
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut courses: Vec<Value> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut account_uid: Option<i64> = None;
-    let mut account_fid = String::new();
+    // 预解析课程链接：缺 courseid 的跳过、按 courseid 去重（与旧串行逻辑一致）
+    let mut inputs: Vec<(String, String)> = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for raw_href in &hrefs {
+            let href = unescape_amp(raw_href);
+            let mut cid = String::new();
+            if let Ok(u) = reqwest::Url::parse(&href) {
+                for (k, v) in u.query_pairs() {
+                    if k == "courseid" || k == "courseId" {
+                        cid = v.to_string();
+                    }
+                }
+            }
+            if cid.is_empty() || !seen.insert(cid.clone()) {
+                continue;
+            }
+            inputs.push((href, cid));
+        }
+    }
 
-    for raw_href in hrefs {
-        let href = unescape_amp(&raw_href);
+    let total = inputs.len();
+    emit_sync_progress(ctx, "chaoxing", "学习通", "start", 0, total, "");
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let sem = Arc::new(tokio::sync::Semaphore::new(COURSE_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (href, _cid0)) in inputs.into_iter().enumerate() {
+        let ctx2 = ctx.clone();
+        let dc = done_count.clone();
+        let sm = sem.clone();
+        set.spawn(async move {
+            let _permit = sm.acquire().await.expect("同步信号量");
+            let ctx = &ctx2;
+            let mut warnings: Vec<String> = Vec::new();
         dbg(ctx, &format!("chaoxing href {}", href.chars().take(90).collect::<String>()));
         let (mut course_id, mut clazzid, mut cpi) = (String::new(), String::new(), String::new());
         if let Ok(u) = reqwest::Url::parse(&href) {
@@ -842,15 +969,15 @@ pub async fn collect_chaoxing(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
                 }
             }
         }
-        if course_id.is_empty() || !seen.insert(course_id.clone()) {
-            continue;
+        if course_id.is_empty() {
+            return (idx, None, None, String::new(), warnings);
         }
         // 打开课程主页（跟随到 stu 页）
         let stu = match http::request(ctx, Platform::Chaoxing, "GET", &href, &[], None).await {
             Ok(r) => r,
             Err(e) => {
                 warnings.push(format!("课程 {}：{}", course_id, e));
-                continue;
+                return (idx, None, None, String::new(), warnings);
             }
         };
         let final_url = stu.final_url.clone();
@@ -884,12 +1011,8 @@ pub async fn collect_chaoxing(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         let bbsid = re_first(&html, r#"(?is)<input[^>]*id="bbsid"[^>]*value="([^"]*)""#)
             .or_else(|| re_first(&html, r#"(?is)bbsid=([a-f0-9]{16,})"#))
             .unwrap_or_default();
-        if account_uid.is_none() {
-            account_uid = user_id.as_deref().and_then(|s| s.parse::<i64>().ok());
-        }
-        if account_fid.is_empty() && !fid.is_empty() {
-            account_fid = fid.clone();
-        }
+        let account_uid = user_id.as_deref().and_then(|s| s.parse::<i64>().ok());
+        let account_fid = fid.clone();
         let title = re_first(&html, r#"(?is)<title>([^<]+)</title>"#).unwrap_or_default();
         let course_name = title.replace("超星学习通", "").trim().to_string();
 
@@ -994,9 +1117,39 @@ pub async fn collect_chaoxing(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         course.insert("taskStatus".into(), json!("none"));
         course.insert("taskText".into(), json!(""));
 
-        courses.push(Value::Object(course));
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let course_val = Value::Object(course);
+        let n = dc.fetch_add(1, Ordering::SeqCst) + 1;
+        emit_sync_progress(ctx, "chaoxing", "学习通", "course", n, total, &js(&course_val, "name"));
+        (idx, Some(course_val), account_uid, account_fid, warnings)
+        });
     }
+
+    // 归并并发结果（保持课程列表原顺序；账号信息按序取首个非空）
+    let mut collected: Vec<(usize, Option<Value>, Option<i64>, String, Vec<String>)> = Vec::new();
+    while let Some(j) = set.join_next().await {
+        match j {
+            Ok(t) => collected.push(t),
+            Err(e) => dbg(ctx, &format!("chaoxing 课程采集任务异常：{}", e)),
+        }
+    }
+    collected.sort_by_key(|(i, _, _, _, _)| *i);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut courses: Vec<Value> = Vec::with_capacity(collected.len());
+    let mut account_uid: Option<i64> = None;
+    let mut account_fid = String::new();
+    for (_, course, uid, fid, w) in collected {
+        warnings.extend(w);
+        if let Some(c) = course {
+            courses.push(c);
+        }
+        if account_uid.is_none() {
+            account_uid = uid;
+        }
+        if account_fid.is_empty() {
+            account_fid = fid;
+        }
+    }
+    emit_sync_progress(ctx, "chaoxing", "学习通", "done", total, total, "");
 
     dbg(ctx, &format!("chaoxing done courses={} warnings={}", courses.len(), warnings.len()));
     Ok(CollectOutcome {
@@ -1305,39 +1458,38 @@ pub async fn sync_platform(ctx: &Ctx, platforms: &[String]) -> Value {
     result
 }
 
-async fn do_sync(ctx: &Ctx, platforms: &[String]) -> Value {
-    let now = now_ms();
-    let mut results = Map::new();
-    let mut any_ok = false;
-    let old_state0 = store_load(ctx);
-    let mut per_platform: Vec<(String, Option<CollectOutcome>, Option<(bool, String)>)> = Vec::new();
-
-    for p in platforms {
-        let plat = match Platform::from_key(p) {
-            Some(x) => x,
-            None => continue,
-        };
-        let label = match plat { Platform::Yuketang => "雨课堂", Platform::Chaoxing => "学习通" };
-        // 登录态预检：未登录直接标记 login_required，且绝不覆盖已有课程数据
-        let logged_in = match plat {
-            Platform::Yuketang => crate::login::yuketang_logged_in(ctx).await,
-            Platform::Chaoxing => crate::login::chaoxing_logged_in(ctx).await,
-        };
-        if !logged_in {
-            let msg = format!("{} 登录已失效，请在 App 内扫码登录", label);
-            results.insert(
-                p.clone(),
-                json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "loginRequired": true, "message": msg }),
-            );
-            per_platform.push((p.clone(), None, Some((true, msg))));
-            continue;
-        }
-        let outcome: Result<CollectOutcome, CollectError> = match plat {
-            Platform::Yuketang => collect_yuketang(ctx).await,
-            Platform::Chaoxing => collect_chaoxing(ctx).await,
-        };
-        match outcome {
-            Ok(mut o) => {
+/// 单平台同步：登录预检 → 采集 → 与旧数据合并（失败保留讨论区等）。
+/// 两平台彼此并发执行，总耗时 ≈ 较慢的一方，而不是两边相加。
+async fn sync_one_platform(
+    ctx: Ctx,
+    p: String,
+    old_state0: Arc<Value>,
+) -> (String, Value, Option<CollectOutcome>, Option<(bool, String)>) {
+    let plat = match Platform::from_key(&p) {
+        Some(x) => x,
+        None => return (p, json!({}), None, None),
+    };
+    let label = match plat { Platform::Yuketang => "雨课堂", Platform::Chaoxing => "学习通" };
+    // 登录态预检：未登录直接标记 login_required，且绝不覆盖已有课程数据
+    let logged_in = match plat {
+        Platform::Yuketang => crate::login::yuketang_logged_in(&ctx).await,
+        Platform::Chaoxing => crate::login::chaoxing_logged_in(&ctx).await,
+    };
+    if !logged_in {
+        let msg = format!("{} 登录已失效，请在 App 内扫码登录", label);
+        return (
+            p,
+            json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "loginRequired": true, "message": msg }),
+            None,
+            Some((true, msg)),
+        );
+    }
+    let outcome: Result<CollectOutcome, CollectError> = match plat {
+        Platform::Yuketang => collect_yuketang(&ctx).await,
+        Platform::Chaoxing => collect_chaoxing(&ctx).await,
+    };
+    match outcome {
+        Ok(mut o) => {
                 // 讨论区采集失败时保留上次结果（groupweb 对纯 HTTP 请求返回"你没有权限操作"，
                 // 浏览器内才放行；这里不覆盖旧数据，避免同步后讨论区被清空）
                 if let Some(old_courses) = old_state0
@@ -1387,38 +1539,84 @@ async fn do_sync(ctx: &Ctx, platforms: &[String]) -> Value {
                 if count == 0 && old_count > 0 {
                     // 采集异常（0 门）但已有数据：保留旧数据，不覆盖
                     let msg = format!("{} 本次未取到课程数据，已保留上次结果", label);
-                    results.insert(
-                        p.clone(),
+                    return (
+                        p,
                         json!({ "ok": false, "courses": old_count, "partial": true, "warnings": [msg.clone()], "message": msg }),
+                        None,
+                        Some((false, msg)),
                     );
-                    per_platform.push((p.clone(), None, Some((false, msg))));
-                    continue;
                 }
-                results.insert(
-                    p.clone(),
+                (
+                    p,
                     json!({
                         "ok": true,
                         "courses": count,
                         "warnings": o.warnings,
                         "message": "已同步",
                     }),
-                );
-                any_ok = true;
-                per_platform.push((p.clone(), Some(o), None));
+                    Some(o),
+                    None,
+                )
             }
-            Err(CollectError::LoginRequired(msg)) => {
+            Err(CollectError::LoginRequired(msg)) => (
+                p,
+                json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "loginRequired": true, "message": msg }),
+                None,
+                Some((true, msg)),
+            ),
+            Err(CollectError::Other(msg)) => (
+                p,
+                json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "message": msg }),
+                None,
+                Some((false, msg)),
+            ),
+    }
+}
+
+async fn do_sync(ctx: &Ctx, platforms: &[String]) -> Value {
+    let now = now_ms();
+    let old_state0 = Arc::new(store_load(ctx));
+
+    // 两平台并发抓取，一边失败不拖累另一边
+    let mut set = tokio::task::JoinSet::new();
+    for p in platforms {
+        let ctx2 = ctx.clone();
+        let p2 = p.clone();
+        let old2 = old_state0.clone();
+        set.spawn(sync_one_platform(ctx2, p2, old2));
+    }
+    let mut collected: Vec<(String, Value, Option<CollectOutcome>, Option<(bool, String)>)> = Vec::new();
+    while let Some(j) = set.join_next().await {
+        match j {
+            Ok(t) => collected.push(t),
+            Err(e) => dbg(ctx, &format!("同步任务异常：{}", e)),
+        }
+    }
+    let mut by_key: std::collections::HashMap<String, (Value, Option<CollectOutcome>, Option<(bool, String)>)> =
+        std::collections::HashMap::new();
+    for (k, entry, outcome, err) in collected {
+        by_key.insert(k, (entry, outcome, err));
+    }
+
+    // 按原平台顺序组装结果
+    let mut results = Map::new();
+    let mut any_ok = false;
+    let mut per_platform: Vec<(String, Option<CollectOutcome>, Option<(bool, String)>)> = Vec::new();
+    for p in platforms {
+        match by_key.remove(p) {
+            Some((entry, outcome, err)) => {
+                if entry.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    any_ok = true;
+                }
+                results.insert(p.clone(), entry);
+                per_platform.push((p.clone(), outcome, err));
+            }
+            None => {
                 results.insert(
                     p.clone(),
-                    json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "loginRequired": true, "message": msg }),
+                    json!({ "ok": false, "courses": 0, "warnings": ["同步任务异常，请重试"], "message": "同步任务异常" }),
                 );
-                per_platform.push((p.clone(), None, Some((true, msg))));
-            }
-            Err(CollectError::Other(msg)) => {
-                results.insert(
-                    p.clone(),
-                    json!({ "ok": false, "courses": 0, "warnings": [msg.clone()], "message": msg }),
-                );
-                per_platform.push((p.clone(), None, Some((false, msg))));
+                per_platform.push((p.clone(), None, Some((false, "同步任务异常".to_string()))));
             }
         }
     }
