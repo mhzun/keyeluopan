@@ -1470,9 +1470,9 @@ async fn sync_one_platform(
         None => return (p, json!({}), None, None),
     };
     let label = match plat { Platform::Yuketang => "雨课堂", Platform::Chaoxing => "学习通" };
-    // 登录态预检：未登录直接标记 login_required，且绝不覆盖已有课程数据
+    // 登录态预检：未登录时先尝试用保存的 Auth 免扫码续期；仍失败才标记 login_required
     let logged_in = match plat {
-        Platform::Yuketang => crate::login::yuketang_logged_in(&ctx).await,
+        Platform::Yuketang => crate::login::yuketang_ensure_logged_in(&ctx).await,
         Platform::Chaoxing => crate::login::chaoxing_logged_in(&ctx).await,
     };
     if !logged_in {

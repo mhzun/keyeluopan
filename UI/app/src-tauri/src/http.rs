@@ -102,7 +102,16 @@ pub async fn request(
         let resp_url = resp.url().to_string();
         {
             let mut guard = jar.lock().expect("jar");
-            guard.store_from_response(&resp_url, resp.headers());
+            let changes = guard.store_from_response(&resp_url, resp.headers());
+            drop(guard);
+            // 仅记录雨课堂会话 Cookie 的脱敏变化（名字/域/路径/过期，不含 value）
+            if platform == Platform::Yuketang {
+                for ch in &changes {
+                    if ch.name == "sessionid" {
+                        crate::util::append_debug_log(&ctx.data_dir, "cookie", &ch.describe());
+                    }
+                }
+            }
         }
         if status.is_redirection() {
             if let Some(loc) = resp

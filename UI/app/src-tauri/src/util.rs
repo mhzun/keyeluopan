@@ -1,5 +1,18 @@
 // 课业罗盘 · 通用工具（时间、时区、格式化），不依赖 chrono。
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// 往 app data 目录的 sync-debug.log 追加一行诊断日志（调用方保证内容已脱敏）。
+pub fn append_debug_log(data_dir: &std::path::Path, tag: &str, msg: &str) {
+    let path = data_dir.join("sync-debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{}] {}: {}", now_ms(), tag, msg.replace('\n', " "));
+    }
+}
 
 pub const ASIA_OFFSET_MS: i64 = 8 * 3600 * 1000; // Asia/Shanghai 固定 UTC+8
 

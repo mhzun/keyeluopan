@@ -2,6 +2,7 @@
 // 模块：state 落库 / 持久 Cookie / 扫码登录 / 同步引擎 / 提醒导出。
 mod cookie_jar;
 mod http;
+mod identity;
 mod login;
 mod model;
 mod remind;
@@ -49,6 +50,8 @@ pub struct Ctx {
     pub jars: Arc<Mutex<HashMap<String, Arc<Mutex<cookie_jar::CookieJar>>>>>,
     pub logins: Arc<Mutex<HashMap<String, login::LoginSession>>>,
     pub syncing: Arc<AtomicBool>,
+    /// 雨课堂会话检查 / 续期 / 登录建立的串行锁（防止并发续期互踢 sessionid）
+    pub yt_auth_lock: Arc<tokio::sync::Mutex<()>>,
     pub app: tauri::AppHandle,
 }
 
@@ -275,6 +278,8 @@ fn open_url(url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Windows：尽早设置进程 AUMID + 注册通知显示名「课业罗盘」（修复通知栏显示 PowerShell）
+    identity::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // 已有实例在运行、又一个实例被启动：把主窗口拉到前台（若窗口已销毁则重建）
@@ -326,6 +331,7 @@ pub fn run() {
                 jars: Arc::new(Mutex::new(HashMap::new())),
                 logins: Arc::new(Mutex::new(HashMap::new())),
                 syncing: Arc::new(AtomicBool::new(false)),
+                yt_auth_lock: Arc::new(tokio::sync::Mutex::new(())),
                 app: app.handle().clone(),
             };
             app.manage(ctx);

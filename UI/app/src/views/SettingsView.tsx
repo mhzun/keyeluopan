@@ -345,6 +345,9 @@ export function SettingsView() {
             </div>
             <ul className="about-list">
               <li>
+                <b>作者</b>：Mohuanzun
+              </li>
+              <li>
                 <b>只读采集</b>：复用本机已登录的雨课堂 / 学习通会话，读取作业、讨论、公告与章节进度，不读取其它数据。
               </li>
               <li>

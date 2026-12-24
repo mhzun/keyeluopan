@@ -144,6 +144,6 @@ cd UI/app/src-tauri ; cargo test --features custom-protocol
 
 ## 开源许可
 
-本项目基于 **GNU General Public License v3.0** 开源，详见 [LICENSE](./LICENSE)。
+本项目基于 **GNU General Public License v3.0** 开源，详见 [LICENSE](./LICENSE)。作者：**Mohuanzun**（GitHub：[@mhzun](https://github.com/mhzun)）。
 
 第三方署名：桌面端 liquid-glass 组件库源自 [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass)（MIT License），相关源文件中已保留署名。

@@ -22,6 +22,31 @@ pub struct StoredCookie {
     pub host_only: bool,
 }
 
+/// 一次 Set-Cookie 处理后的脱敏变化摘要（只记元数据，绝不包含 value）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieChange {
+    pub action: &'static str,
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    pub host_only: bool,
+    /// 距现在多少秒后过期；None 表示会话级或无过期时间
+    pub expires_in_secs: Option<i64>,
+}
+
+impl CookieChange {
+    pub fn describe(&self) -> String {
+        let exp = match self.expires_in_secs {
+            Some(s) => format!("expires_in={}s", s),
+            None => "session".to_string(),
+        };
+        format!(
+            "{} name={} domain={} path={} host_only={} {}",
+            self.action, self.name, self.domain, self.path, self.host_only, exp
+        )
+    }
+}
+
 pub struct CookieJar {
     pub path: PathBuf,
     pub cookies: Vec<StoredCookie>,
@@ -68,14 +93,20 @@ impl CookieJar {
             || reqpath.starts_with(cpath)
     }
 
-    /// 生成用于请求 url 的 Cookie 头
-    pub fn header_for(&self, url: &str) -> Option<String> {
-        let u = reqwest::Url::parse(url).ok()?;
-        let host = u.host_str()?.to_string();
+    /// 选出当前对 url 有效（域名 / 路径 / secure / 未过期）的 cookie
+    fn live_cookies_for(&self, url: &str) -> Vec<&StoredCookie> {
+        let mut out = Vec::new();
+        let u = match reqwest::Url::parse(url) {
+            Ok(u) => u,
+            Err(_) => return out,
+        };
+        let host = match u.host_str() {
+            Some(h) => h.to_string(),
+            None => return out,
+        };
         let reqpath = if u.path().is_empty() { "/" } else { u.path() };
         let scheme = u.scheme();
         let now = now_ms();
-        let mut parts = Vec::new();
         for c in &self.cookies {
             if !self.host_matches(c, &host) {
                 continue;
@@ -91,8 +122,18 @@ impl CookieJar {
                     continue;
                 }
             }
-            parts.push(format!("{}={}", c.name, c.value));
+            out.push(c);
         }
+        out
+    }
+
+    /// 生成用于请求 url 的 Cookie 头
+    pub fn header_for(&self, url: &str) -> Option<String> {
+        let parts: Vec<String> = self
+            .live_cookies_for(url)
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
         if parts.is_empty() {
             None
         } else {
@@ -100,15 +141,32 @@ impl CookieJar {
         }
     }
 
-    /// 从响应的 Set-Cookie 头更新 jar（然后落盘）
-    pub fn store_from_response(&mut self, url: &str, headers: &reqwest::header::HeaderMap) {
+    /// url 对应的请求是否会带上某个未过期 cookie（只回答有无，不暴露 value）
+    pub fn has_live_cookie(&self, url: &str, name: &str) -> bool {
+        self.live_cookies_for(url).iter().any(|c| c.name == name)
+    }
+
+    fn domain_variants_overlap(a: &str, b: &str) -> bool {
+        let a = a.trim_start_matches('.').to_ascii_lowercase();
+        let b = b.trim_start_matches('.').to_ascii_lowercase();
+        a == b || a.ends_with(&format!(".{}", b)) || b.ends_with(&format!(".{}", a))
+    }
+
+    /// 从响应的 Set-Cookie 头更新 jar（然后落盘）。
+    /// 返回脱敏变化摘要（只含 name/domain/path/host_only/过期秒数，不含 value）。
+    pub fn store_from_response(
+        &mut self,
+        url: &str,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Vec<CookieChange> {
+        let mut changes = Vec::new();
         let u = match reqwest::Url::parse(url) {
             Ok(u) => u,
-            Err(_) => return,
+            Err(_) => return changes,
         };
         let host = match u.host_str() {
             Some(h) => h.to_ascii_lowercase(),
-            None => return,
+            None => return changes,
         };
         let default_path = default_cookie_path(u.path());
         let now = now_ms();
@@ -117,69 +175,106 @@ impl CookieJar {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            if let Ok(cookie) = cookie::Cookie::parse(raw.to_string()) {
-                let name = cookie.name().to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let value = cookie.value().to_string();
-                let (domain, host_only) = match cookie.domain() {
-                    Some(d) => (d.trim_start_matches('.').to_ascii_lowercase(), false),
-                    None => (host.clone(), true),
-                };
-                let path = cookie
-                    .path()
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| default_path.clone());
-                let secure = cookie.secure().unwrap_or(false);
-                let http_only = cookie.http_only().unwrap_or(false);
-                let mut expires: Option<i64> = None;
-                if let Some(max_age) = cookie.max_age() {
-                    let secs = max_age.whole_seconds();
-                    if secs <= 0 {
-                        // 删除该 cookie
-                        self.cookies.retain(|c| {
-                            !(c.name == name
-                                && c.domain.eq_ignore_ascii_case(&domain)
-                                && c.path == path)
-                        });
-                        continue;
-                    }
-                    expires = Some(now + secs * 1000);
-                } else if let Some(exp) = cookie.expires() {
-                    use cookie::Expiration;
-                    match exp {
-                        Expiration::DateTime(dt) => {
-                            expires = Some(dt.unix_timestamp() * 1000);
-                        }
-                        Expiration::Session => {
-                            expires = None;
-                        }
-                    }
-                }
-                // 替换同名同域同路径
-                self.cookies.retain(|c| {
-                    !(c.name == name
-                        && c.domain.eq_ignore_ascii_case(&domain)
-                        && c.path == path)
-                });
-                self.cookies.push(StoredCookie {
-                    name,
-                    value,
-                    domain,
-                    path,
-                    secure,
-                    http_only,
-                    expires,
-                    host_only,
-                });
+            let cookie = match cookie::Cookie::parse(raw.to_string()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let name = cookie.name().to_string();
+            if name.is_empty() {
+                continue;
             }
+            let value = cookie.value().to_string();
+            let (domain, host_only) = match cookie.domain() {
+                Some(d) => (d.trim_start_matches('.').to_ascii_lowercase(), false),
+                None => (host.clone(), true),
+            };
+            let path = cookie
+                .path()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| default_path.clone());
+            let secure = cookie.secure().unwrap_or(false);
+            let http_only = cookie.http_only().unwrap_or(false);
+
+            let mut delete = false;
+            let mut expires: Option<i64> = None;
+            if let Some(max_age) = cookie.max_age() {
+                let secs = max_age.whole_seconds();
+                if secs <= 0 {
+                    delete = true;
+                } else {
+                    expires = Some(now + secs * 1000);
+                }
+            } else if let Some(exp) = cookie.expires() {
+                use cookie::Expiration;
+                match exp {
+                    Expiration::DateTime(dt) => {
+                        let ms = dt.unix_timestamp() * 1000;
+                        if ms < now {
+                            delete = true;
+                        } else {
+                            expires = Some(ms);
+                        }
+                    }
+                    Expiration::Session => {
+                        expires = None;
+                    }
+                }
+            }
+
+            // 替换同名同路径、域名重叠的旧 cookie。
+            // 覆盖 host-only（www.yuketang.cn）↔ Domain 变体（.yuketang.cn）：
+            // 服务端轮换 sessionid 时若 Domain 属性变化，旧值不应残留在 jar 里重复发送。
+            let mut replaced = false;
+            self.cookies.retain(|c| {
+                let same = c.name == name
+                    && c.path == path
+                    && Self::domain_variants_overlap(&c.domain, &domain);
+                if same {
+                    replaced = true;
+                }
+                !same
+            });
+
+            if delete {
+                if replaced {
+                    changes.push(CookieChange {
+                        action: "delete",
+                        name,
+                        domain,
+                        path,
+                        host_only,
+                        expires_in_secs: None,
+                    });
+                }
+                continue;
+            }
+
+            let expires_in_secs = expires.map(|e| ((e - now) / 1000).max(0));
+            changes.push(CookieChange {
+                action: if replaced { "rotate" } else { "set" },
+                name: name.clone(),
+                domain: domain.clone(),
+                path: path.clone(),
+                host_only,
+                expires_in_secs,
+            });
+            self.cookies.push(StoredCookie {
+                name,
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+                expires,
+                host_only,
+            });
         }
         // 清理过期
         let now2 = now_ms();
         self.cookies
             .retain(|c| c.expires.map(|e| e >= now2).unwrap_or(true));
         self.save();
+        changes
     }
 
     /// 清空（退出登录）
@@ -196,5 +291,127 @@ fn default_cookie_path(path: &str) -> String {
     match path.rfind('/') {
         Some(0) | None => "/".to_string(),
         Some(idx) => path[..idx].to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    fn tmp_jar(tag: &str) -> CookieJar {
+        let dir = std::env::temp_dir().join(format!("hc_cj_{}_{}", tag, now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        CookieJar::load(dir.join("cookies_test.json"))
+    }
+
+    fn set_cookie_headers(lines: &[&str]) -> HeaderMap {
+        let mut hm = HeaderMap::new();
+        for line in lines {
+            hm.append(SET_COOKIE, HeaderValue::from_str(line).unwrap());
+        }
+        hm
+    }
+
+    fn count_name(cookies: &[StoredCookie], name: &str) -> usize {
+        cookies.iter().filter(|c| c.name == name).count()
+    }
+
+    #[test]
+    fn session_rotation_replaces_value_and_extends_expiry() {
+        let mut jar = tmp_jar("rotate");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        let c1 = jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-alpha; Path=/; Max-Age=43200; Secure; HttpOnly"]),
+        );
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].action, "set");
+        assert_eq!(c1[0].name, "sessionid");
+        assert!(c1[0].expires_in_secs.unwrap() > 43100);
+        let first_exp = jar.cookies[0].expires.unwrap();
+
+        let c2 = jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-beta; Path=/; Max-Age=43200; Secure; HttpOnly"]),
+        );
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].action, "rotate");
+        assert_eq!(count_name(&jar.cookies, "sessionid"), 1);
+        assert_eq!(jar.cookies[0].value, "fixture-beta");
+        assert!(jar.cookies[0].expires.unwrap() >= first_exp);
+        let header = jar.header_for(url).unwrap();
+        assert_eq!(header, "sessionid=fixture-beta");
+        // 诊断摘要绝不能泄露 cookie 值
+        assert!(!c2[0].describe().contains("fixture-beta"));
+        assert!(!c1[0].describe().contains("fixture-alpha"));
+        assert!(c2[0].describe().contains("name=sessionid"));
+        assert!(c2[0].describe().contains("domain=www.yuketang.cn"));
+    }
+
+    #[test]
+    fn domain_variant_supersedes_host_only_cookie() {
+        let mut jar = tmp_jar("domain");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-host; Path=/; Secure; HttpOnly"]),
+        );
+        let changes = jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-domain; Path=/; Domain=.yuketang.cn; Max-Age=43200"]),
+        );
+        assert_eq!(changes[0].action, "rotate");
+        assert_eq!(count_name(&jar.cookies, "sessionid"), 1);
+        let c = &jar.cookies[0];
+        assert_eq!(c.domain, "yuketang.cn");
+        assert!(!c.host_only);
+        assert_eq!(c.value, "fixture-domain");
+        assert_eq!(
+            jar.header_for(url).unwrap(),
+            "sessionid=fixture-domain"
+        );
+        // 域名变体仍应覆盖主域名与子域名
+        assert!(jar.has_live_cookie("https://yuketang.cn/", "sessionid"));
+        assert!(jar.has_live_cookie("https://changjiang.yuketang.cn/", "sessionid"));
+    }
+
+    #[test]
+    fn max_age_zero_deletes_cookie_across_domain_variants() {
+        let mut jar = tmp_jar("delete");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-old; Path=/; Domain=.yuketang.cn; Max-Age=43200"]),
+        );
+        assert!(jar.has_live_cookie(url, "sessionid"));
+        let changes = jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=; Path=/; Max-Age=0; Secure; HttpOnly"]),
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].action, "delete");
+        assert_eq!(changes[0].name, "sessionid");
+        assert_eq!(count_name(&jar.cookies, "sessionid"), 0);
+        assert!(!jar.has_live_cookie(url, "sessionid"));
+        assert!(jar.header_for(url).is_none());
+    }
+
+    #[test]
+    fn expired_cookie_is_not_sent() {
+        let mut jar = tmp_jar("expired");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        jar.cookies.push(StoredCookie {
+            name: "sessionid".to_string(),
+            value: "fixture-expired".to_string(),
+            domain: "www.yuketang.cn".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            expires: Some(now_ms() - 1000),
+            host_only: true,
+        });
+        assert!(!jar.has_live_cookie(url, "sessionid"));
+        assert!(jar.header_for(url).is_none());
     }
 }

@@ -5,6 +5,11 @@ use crate::util::now_ms;
 use crate::{Ctx, Platform};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+
+const YT_USERINFO_URL: &str = "https://www.yuketang.cn/v2/api/web/userinfo";
+const YT_WEB_LOGIN_URL: &str = "https://www.yuketang.cn/pc/web_login";
 
 #[derive(Clone, Debug)]
 pub struct LoginSession {
@@ -51,6 +56,269 @@ fn yt_headers() -> Vec<(String, String)> {
     // 登录相关接口（app-web-pre-info / app-web-login / userinfo）实测只需要 xtbz 标识，
     // 不需要学校 id；学校 id 只在同步阶段的逐课程接口使用，且从课程响应动态获取。
     vec![("xtbz".to_string(), "ykt".to_string())]
+}
+
+// ------------------------------------------------------------------
+// 雨课堂会话续期凭据（扫码确认时下发 UserID/Auth，可免扫码换新 sessionid）
+// ------------------------------------------------------------------
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct YuketangRenew {
+    #[serde(rename = "userId")]
+    user_id: String,
+    auth: String,
+}
+
+fn yt_log(ctx: &Ctx, msg: &str) {
+    crate::util::append_debug_log(&ctx.data_dir, "yt-auth", msg);
+}
+
+fn valid_yt_user_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_yt_auth(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16384 && !s.bytes().any(|b| b == b'\r' || b == b'\n')
+}
+
+fn yt_renew_path(ctx: &Ctx) -> PathBuf {
+    ctx.data_dir.join("yuketang_renew.json")
+}
+
+fn parse_yt_renew(raw: &str) -> Option<YuketangRenew> {
+    let creds: YuketangRenew = serde_json::from_str(raw).ok()?;
+    if valid_yt_user_id(&creds.user_id) && valid_yt_auth(&creds.auth) {
+        Some(creds)
+    } else {
+        None
+    }
+}
+
+fn load_yt_renew_file(path: &std::path::Path) -> Option<YuketangRenew> {
+    parse_yt_renew(&fs::read_to_string(path).ok()?)
+}
+
+fn save_yt_renew_file(path: &std::path::Path, creds: &YuketangRenew) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string(creds).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+fn load_yt_renew(ctx: &Ctx) -> Option<YuketangRenew> {
+    load_yt_renew_file(&yt_renew_path(ctx))
+}
+
+fn save_yt_renew(ctx: &Ctx, creds: &YuketangRenew) -> Result<(), String> {
+    save_yt_renew_file(&yt_renew_path(ctx), creds)
+}
+
+/// 构造 /pc/web_login 的 JSON 请求体：ID 可解析为 i64 时保持数字类型（与官方登录页一致）。
+fn yt_web_login_body(creds: &YuketangRenew) -> Value {
+    match creds.user_id.parse::<i64>() {
+        Ok(n) => json!({ "UserID": n, "Auth": creds.auth }),
+        Err(_) => json!({ "UserID": creds.user_id, "Auth": creds.auth }),
+    }
+}
+
+/// 单次 POST /pc/web_login；返回 (是否下发/已有 sessionid, 响应摘要)。
+async fn post_yt_web_login(ctx: &Ctx, label: &str, content_type: &str, body: Vec<u8>) -> (bool, String) {
+    let headers = vec![
+        ("Content-Type".to_string(), content_type.to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("xtbz".to_string(), "ykt".to_string()),
+        ("X-Client".to_string(), "h5".to_string()),
+        ("Xt-Agent".to_string(), "h5".to_string()),
+        ("Origin".to_string(), "https://www.yuketang.cn".to_string()),
+        (
+            "Referer".to_string(),
+            "https://www.yuketang.cn/web/".to_string(),
+        ),
+        ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
+    ];
+    match http::request(
+        ctx,
+        Platform::Yuketang,
+        "POST",
+        YT_WEB_LOGIN_URL,
+        &headers,
+        Some(body),
+    )
+    .await
+    {
+        Ok(resp) => {
+            let ct = resp
+                .content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let body_ok = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("success")
+                        .and_then(|x| x.as_bool())
+                        .or_else(|| {
+                            v.get("code")
+                                .and_then(|x| x.as_i64())
+                                .map(|c| c == 0 || c == 200)
+                        })
+                });
+            let has_sid = http::jar_of(ctx, Platform::Yuketang)
+                .lock()
+                .map(|j| j.has_live_cookie(YT_USERINFO_URL, "sessionid"))
+                .unwrap_or(false);
+            let summary = format!(
+                "POST /pc/web_login[{}] => http {} ct={} body_ok={} sessionid={}",
+                label,
+                resp.status,
+                if ct.is_empty() { "-" } else { &ct },
+                match body_ok {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "-",
+                },
+                if has_sid { "yes" } else { "no" },
+            );
+            (has_sid, summary)
+        }
+        Err(e) => (
+            false,
+            format!("POST /pc/web_login[{}] failed: {}", label, e),
+        ),
+    }
+}
+
+fn extract_yt_renew(v: &Value) -> Option<YuketangRenew> {
+    let data = match v.get("data").and_then(|d| d.as_object()) {
+        Some(d) => d,
+        None => v.as_object()?,
+    };
+    let uid = data
+        .get("UserID")
+        .or_else(|| data.get("user_id"))
+        .or_else(|| data.get("UserId"))
+        .or_else(|| data.get("userid"))?;
+    let user_id = match uid {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if !valid_yt_user_id(&user_id) {
+        return None;
+    }
+    let auth = data
+        .get("Auth")
+        .or_else(|| data.get("auth"))?
+        .as_str()?
+        .trim()
+        .to_string();
+    if !valid_yt_auth(&auth) {
+        return None;
+    }
+    Some(YuketangRenew { user_id, auth })
+}
+
+/// 用保存的 UserID/Auth 调 POST /pc/web_login 换新的 sessionid 并验证可用。
+/// 先按官方登录页口径（JSON body + form-urlencoded Content-Type），每次尝试后都用
+/// userinfo 验证；失败再以 application/json 重试（避免旧 sessionid 残留导致误判成功）。
+async fn renew_yuketang_session(ctx: &Ctx) -> bool {
+    let creds = match load_yt_renew(ctx) {
+        Some(c) => c,
+        None => {
+            yt_log(ctx, "renew skipped: no saved UserID/Auth");
+            return false;
+        }
+    };
+    let body_val = yt_web_login_body(&creds);
+    let body_bytes = match serde_json::to_vec(&body_val) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let attempts = [
+        ("form", "application/x-www-form-urlencoded; charset=UTF-8"),
+        ("json", "application/json; charset=UTF-8"),
+    ];
+    for (label, ct) in attempts {
+        let (has_sid, summary) = post_yt_web_login(ctx, label, ct, body_bytes.clone()).await;
+        yt_log(ctx, &summary);
+        if has_sid && yuketang_logged_in(ctx).await {
+            yt_log(ctx, &format!("renew verified via [{}] attempt", label));
+            return true;
+        }
+    }
+    false
+}
+
+/// 扫码确认成功后：保存续期凭据并确保 sessionid 已落 jar（必要时用 /pc/web_login 换取）。
+async fn establish_yt_session_after_login(ctx: &Ctx, response: &Value) -> bool {
+    match extract_yt_renew(response) {
+        Some(creds) => match save_yt_renew(ctx, &creds) {
+            Ok(()) => yt_log(ctx, "saved renew credential (UserID/Auth)"),
+            Err(e) => yt_log(ctx, &format!("save renew credential failed: {}", e)),
+        },
+        None => yt_log(
+            ctx,
+            "app-web-login ok but response has no usable UserID/Auth; auto-renew unavailable",
+        ),
+    }
+    let _guard = ctx.yt_auth_lock.lock().await;
+    if yuketang_logged_in(ctx).await {
+        yt_log(ctx, "session cookie ready after QR confirm");
+        return true;
+    }
+    yt_log(
+        ctx,
+        "no usable session after QR confirm; exchanging UserID/Auth via /pc/web_login",
+    );
+    if renew_yuketang_session(ctx).await {
+        yt_log(ctx, "session cookie ready after /pc/web_login exchange");
+        true
+    } else {
+        yt_log(ctx, "session still not ready after login");
+        false
+    }
+}
+
+/// 雨课堂登录态预检（同步前 / 保活心跳 / 点登录时调用）：
+/// sessionid 有效直接返回；失效或缺失时用保存的 UserID/Auth 免扫码换新 sessionid 再校验。
+pub async fn yuketang_ensure_logged_in(ctx: &Ctx) -> bool {
+    let _guard = ctx.yt_auth_lock.lock().await;
+    let has_sid = http::jar_of(ctx, Platform::Yuketang)
+        .lock()
+        .map(|j| j.has_live_cookie(YT_USERINFO_URL, "sessionid"))
+        .unwrap_or(false);
+    if has_sid && yuketang_logged_in(ctx).await {
+        return true;
+    }
+    if load_yt_renew(ctx).is_none() {
+        if has_sid {
+            yt_log(ctx, "session check failed and no saved UserID/Auth (scan required)");
+        }
+        return false;
+    }
+    yt_log(
+        ctx,
+        if has_sid {
+            "session check failed; trying renew with saved UserID/Auth"
+        } else {
+            "sessionid missing/expired; trying renew with saved UserID/Auth"
+        },
+    );
+    let ok = renew_yuketang_session(ctx).await;
+    if ok {
+        yt_log(ctx, "session renewed successfully (no QR scan needed)");
+    } else {
+        yt_log(ctx, "renew failed (no sessionid or verification failed)");
+    }
+    ok
+}
+
+/// 会话保活心跳：发一次轻量已授权请求续滑动窗口；失效则自动用 Auth 续期。
+pub async fn yuketang_keepalive(ctx: &Ctx) {
+    let _ = yuketang_ensure_logged_in(ctx).await;
 }
 
 fn get_session(ctx: &Ctx, platform: &str) -> Option<LoginSession> {
@@ -129,8 +397,8 @@ pub async fn start(ctx: &Ctx, platform: &str) -> Value {
 }
 
 async fn start_yuketang(ctx: &Ctx, sess: &mut LoginSession) -> Result<(), String> {
-    // 1) 先探测登录态，已登录直接确认
-    if yuketang_logged_in(ctx).await {
+    // 1) 先探测登录态；若 sessionid 过期但已保存续期凭据，会先尝试免扫码续期
+    if yuketang_ensure_logged_in(ctx).await {
         sess.state = "confirmed".to_string();
         sess.message = "检测到雨课堂登录态有效，无需扫码".to_string();
         sess.nickname = yuketang_nickname(ctx).await.unwrap_or_default();
@@ -260,8 +528,15 @@ async fn poll_yuketang(ctx: &Ctx, sess: &mut LoginSession) -> Result<(), String>
                 .or_else(|| j.get("code").and_then(|x| x.as_i64()).map(|c| c == 0 || c == 200))
                 .unwrap_or(false);
             if ok {
+                // 保存 UserID/Auth 用于以后免扫码续期，并确保 sessionid 已建立
+                let established = establish_yt_session_after_login(ctx, &j).await;
                 sess.state = "confirmed".to_string();
-                sess.message = "雨课堂登录成功".to_string();
+                sess.message = if established {
+                    "雨课堂登录成功".to_string()
+                } else {
+                    "雨课堂登录成功（会话建立待确认）".to_string()
+                };
+                sess.nickname = yuketang_nickname(ctx).await.unwrap_or_default();
                 return Ok(());
             }
             if d.get("scanned").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -444,7 +719,7 @@ pub async fn yuketang_logged_in(ctx: &Ctx) -> bool {
         ctx,
         Platform::Yuketang,
         "GET",
-        "https://www.yuketang.cn/v2/api/web/userinfo",
+        YT_USERINFO_URL,
         &yt_headers(),
         None,
     )
@@ -471,7 +746,7 @@ pub async fn yuketang_nickname(ctx: &Ctx) -> Option<String> {
     let j = http::get_json(
         ctx,
         Platform::Yuketang,
-        "https://www.yuketang.cn/v2/api/web/userinfo",
+        YT_USERINFO_URL,
         &yt_headers(),
     )
     .await
@@ -519,4 +794,75 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_login_renew_credentials() {
+        let camel = json!({
+            "code": 0,
+            "data": { "UserID": 1770874855697768320u64, "Auth": "fixture-auth-a" }
+        });
+        let c = extract_yt_renew(&camel).expect("camelCase fields should parse");
+        assert_eq!(c.user_id, "1770874855697768320");
+        assert_eq!(c.auth, "fixture-auth-a");
+
+        let snake = json!({
+            "code": 0,
+            "data": { "user_id": "42", "auth": "fixture-auth-b" }
+        });
+        let d = extract_yt_renew(&snake).expect("snake_case fields should parse");
+        assert_eq!(d.user_id, "42");
+        assert_eq!(d.auth, "fixture-auth-b");
+
+        assert!(extract_yt_renew(&json!({ "data": { "UserID": true, "Auth": "x" } })).is_none());
+        assert!(extract_yt_renew(&json!({ "data": { "UserID": "42", "Auth": "" } })).is_none());
+        assert!(
+            extract_yt_renew(&json!({ "data": { "UserID": "42", "Auth": "bad\nline" } })).is_none()
+        );
+        assert!(extract_yt_renew(&json!({ "data": { "UserID": "abc", "Auth": "x" } })).is_none());
+    }
+
+    #[test]
+    fn renew_credentials_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join(format!("hc_yt_renew_{}", now_ms()));
+        let path = dir.join("yuketang_renew.json");
+        let creds = YuketangRenew {
+            user_id: "1770874855697768320".to_string(),
+            auth: "fixture-auth-roundtrip".to_string(),
+        };
+        save_yt_renew_file(&path, &creds).unwrap();
+        let loaded = load_yt_renew_file(&path).expect("saved credentials should load");
+        assert_eq!(loaded.user_id, creds.user_id);
+        assert_eq!(loaded.auth, creds.auth);
+
+        // 非法 / 损坏凭据不会被采用
+        fs::write(&path, r#"{"userId":"not-digits","auth":"x"}"#).unwrap();
+        assert!(load_yt_renew_file(&path).is_none());
+        fs::write(&path, "not json").unwrap();
+        assert!(load_yt_renew_file(&path).is_none());
+        assert!(load_yt_renew_file(&dir.join("missing.json")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_login_body_keeps_numeric_user_id_when_possible() {
+        let numeric = YuketangRenew {
+            user_id: "1770874855697768320".to_string(),
+            auth: "fixture-auth".to_string(),
+        };
+        let b = yt_web_login_body(&numeric);
+        assert!(b.get("UserID").map(|x| x.is_i64() || x.is_u64()).unwrap_or(false));
+        assert_eq!(b.get("UserID").and_then(|x| x.as_i64()), Some(1770874855697768320));
+
+        let non_numeric = YuketangRenew {
+            user_id: "123456789012345678901234567890".to_string(),
+            auth: "fixture-auth".to_string(),
+        };
+        let s = yt_web_login_body(&non_numeric);
+        assert!(s.get("UserID").map(|x| x.is_string()).unwrap_or(false));
+    }
 }

@@ -166,11 +166,22 @@ pub fn start_scheduler(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         // 启动后稍等，避免和界面首次加载抢资源
         std::thread::sleep(std::time::Duration::from_secs(30));
+        let mut last_yt_ping: i64 = 0;
         loop {
             let ctx = match app.try_state::<Ctx>() {
                 Some(s) => s.inner().clone(),
                 None => break,
             };
+            let now = now_ms();
+            // 雨课堂会话保活：12h 滑动 Cookie，每 30 分钟一次轻量已授权请求续期；
+            // 睡眠唤醒 / 重启开机后 now-last 远超间隔，会立即补一次；失效则自动用保存的 Auth 续期。
+            if now - last_yt_ping >= 30 * 60_000 {
+                last_yt_ping = now;
+                let c = ctx.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::login::yuketang_keepalive(&c).await;
+                });
+            }
             // 自动同步（异步执行）
             let st = store::load_state(&ctx.state_path);
             let minutes = st
@@ -182,7 +193,6 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                 .get("syncedAt")
                 .and_then(|x| x.as_i64())
                 .unwrap_or(0);
-            let now = now_ms();
             let should_sync = minutes > 0 && now - last >= minutes * 60_000 && !ctx.syncing.load(std::sync::atomic::Ordering::SeqCst);
             if should_sync {
                 let c = ctx.clone();
