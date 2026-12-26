@@ -114,50 +114,140 @@ pub fn save_state(path: &Path, value: &Value) -> Result<(), String> {
     write_json(path, value)
 }
 
+fn read_for_mutate(path: &Path) -> Value {
+    match fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str::<Value>(&t).unwrap_or_else(|_| default_state()),
+        Err(_) => default_state(),
+    }
+}
+
 /// 在锁内对 state 做一次读改写，返回新 state
 pub fn mutate<F: FnOnce(&mut Value)>(path: &Path, f: F) -> Result<Value, String> {
     let _g = lock();
-    let mut st = match fs::read_to_string(path) {
-        Ok(t) => serde_json::from_str::<Value>(&t).unwrap_or_else(|_| default_state()),
-        Err(_) => default_state(),
-    };
+    let mut st = read_for_mutate(path);
     f(&mut st);
     write_json(path, &st)?;
     Ok(st)
 }
 
-pub fn ignore_todo(path: &Path, key: &str) -> Result<Value, String> {
-    mutate(path, |st| {
-        let arr = st
-            .as_object_mut()
-            .and_then(|o| o.get_mut("ignored"))
-            .and_then(|v| v.as_array_mut());
-        if let Some(arr) = arr {
-            let exists = arr.iter().any(|x| match x {
-                Value::String(k) => k == key,
-                _ => x.get("key").and_then(|k| k.as_str()) == Some(key),
-            });
-            if !exists {
-                arr.push(json!({ "key": key, "at": now_ms() }));
-            }
-        } else if let Some(o) = st.as_object_mut() {
-            o.insert("ignored".to_string(), json!([{ "key": key, "at": now_ms() }]));
+/// 在锁内对 state 做读改写；仅当闭包返回 true（确有修改）时落盘，返回最新 state。
+pub fn mutate_checked<F: FnOnce(&mut Value) -> bool>(path: &Path, f: F) -> Result<Value, String> {
+    let _g = lock();
+    let mut st = read_for_mutate(path);
+    if f(&mut st) {
+        write_json(path, &st)?;
+    }
+    Ok(st)
+}
+
+/// 在 store 锁内读取最新 state 并执行回调（不落盘）。
+/// 用于通知发送前的二次校验，使「校验 + 发送」与 ignore_todo 等写操作串行化，
+/// 避免用户刚忽略任务、并发的提醒/同步却仍把旧通知弹出来。
+pub fn with_state<R, F: FnOnce(&Value) -> R>(path: &Path, f: F) -> R {
+    let _g = lock();
+    let st = read_for_mutate(path);
+    f(&st)
+}
+
+fn remove_notified_deadline(st: &mut Value, key: &str) -> bool {
+    st.get_mut("meta")
+        .and_then(|m| m.get_mut("notifiedDeadlines"))
+        .and_then(|x| x.as_object_mut())
+        .and_then(|nd| nd.remove(key))
+        .is_some()
+}
+
+fn known_remove(st: &mut Value, key: &str) -> bool {
+    match st.get_mut("knownPending").and_then(|x| x.as_array_mut()) {
+        Some(arr) => {
+            let before = arr.len();
+            arr.retain(|x| crate::model::vstr(x) != key);
+            arr.len() != before
         }
+        None => false,
+    }
+}
+
+fn known_add_sorted(st: &mut Value, key: &str) -> bool {
+    let Some(o) = st.as_object_mut() else {
+        return false;
+    };
+    let entry = o.entry("knownPending".to_string()).or_insert_with(|| json!([]));
+    if !entry.is_array() {
+        *entry = json!([]);
+    }
+    let arr = entry.as_array_mut().expect("knownPending 已确保为数组");
+    let mut keys: Vec<String> = arr.iter().map(crate::model::vstr).collect();
+    if keys.iter().any(|k| k == key) {
+        return false;
+    }
+    keys.push(key.to_string());
+    keys.sort();
+    keys.dedup();
+    *arr = keys.into_iter().map(Value::String).collect();
+    true
+}
+
+pub fn ignore_todo(path: &Path, key: &str) -> Result<Value, String> {
+    mutate_checked(path, |st| {
+        let mut changed = false;
+        let now = now_ms();
+        if let Some(o) = st.as_object_mut() {
+            let entry = o.entry("ignored".to_string()).or_insert_with(|| json!([]));
+            if let Some(arr) = entry.as_array_mut() {
+                let exists = arr.iter().any(|x| match x {
+                    Value::String(k) => k == key,
+                    _ => x.get("key").and_then(|k| k.as_str()) == Some(key),
+                });
+                if !exists {
+                    arr.push(json!({ "key": key, "at": now }));
+                    changed = true;
+                }
+            } else {
+                *entry = json!([{ "key": key, "at": now }]);
+                changed = true;
+            }
+        }
+        // 忽略后同步维护提醒/基线元数据：
+        // - 从 knownPending 移除，语义上不再属于「当前未忽略待办基线」
+        // - 清掉 notifiedDeadlines，恢复后若仍临近截止可重新提醒
+        if known_remove(st, key) {
+            changed = true;
+        }
+        if remove_notified_deadline(st, key) {
+            changed = true;
+        }
+        changed
     })
 }
 
 pub fn restore_todo(path: &Path, key: &str) -> Result<Value, String> {
-    mutate(path, |st| {
+    mutate_checked(path, |st| {
+        let mut changed = false;
         if let Some(arr) = st
-            .as_object_mut()
-            .and_then(|o| o.get_mut("ignored"))
+            .get_mut("ignored")
             .and_then(|v| v.as_array_mut())
         {
+            let before = arr.len();
             arr.retain(|x| match x {
                 Value::String(k) => k != key,
                 _ => x.get("key").and_then(|k| k.as_str()) != Some(key),
             });
+            if arr.len() != before {
+                changed = true;
+            }
         }
+        // 恢复后清除截止提醒去重记录：若仍在提醒窗口内，稍后会再次提醒
+        if remove_notified_deadline(st, key) {
+            changed = true;
+        }
+        // 若该 key 仍属于当前官方待办，加回 knownPending 基线，
+        // 避免下次同步把它误判成「新增待办」再推一次通知
+        let still_official = crate::model::official_key_list(st).iter().any(|k| k == key);
+        if still_official && known_add_sorted(st, key) {
+            changed = true;
+        }
+        changed
     })
 }
 

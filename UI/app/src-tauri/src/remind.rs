@@ -1,36 +1,94 @@
 // 课业罗盘 · 提醒（截止提醒 / 每日小结 / 新增待办）与后台自动同步调度、角标。
 use crate::model;
 use crate::store;
+use crate::toast;
 use crate::util::{asia_date, asia_hour_min, now_ms};
 use crate::Ctx;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tauri::Manager;
-use tauri_plugin_notification::NotificationExt;
 
-/// 发送系统通知（受 settings.notifications 控制）
-pub fn notify(ctx: &Ctx, title: &str, body: &str) {
-    let st = store::load_state(&ctx.state_path);
-    let enabled = st
-        .get("settings")
+fn notifications_enabled(st: &Value) -> bool {
+    st.get("settings")
         .and_then(|s| s.get("notifications"))
         .and_then(|x| x.as_bool())
-        .unwrap_or(true);
-    if !enabled {
+        .unwrap_or(true)
+}
+
+/// 在 store 锁内发送并记录日志（调用方已在锁内完成忽略/待办校验）。
+fn send_locked(ctx: &Ctx, st: &Value, title: &str, body: &str, tag: &str) {
+    if !notifications_enabled(st) {
         append_notify_log(ctx, title, body, "disabled-by-settings");
         return;
     }
-    let res = ctx
-        .app
-        .notification()
-        .builder()
-        .title(title.to_string())
-        .body(body.to_string())
-        .show();
-    match res {
+    match toast::show(ctx, title, body, tag) {
         Ok(()) => append_notify_log(ctx, title, body, "ok"),
         Err(e) => append_notify_log(ctx, title, body, &format!("err:{e}")),
     }
+}
+
+/// 发送截止提醒：store 锁内二次确认待办仍存在且未被忽略，并与 ignore_todo 串行化。
+pub fn notify_deadline(ctx: &Ctx, key: &str, body: &str) {
+    let tag = toast::todo_tag(key);
+    store::with_state(&ctx.state_path, |st| {
+        if model::ignored_keys(st).contains(key) {
+            append_notify_log(ctx, "截止提醒", body, "skipped:ignored");
+            return;
+        }
+        if !model::official_todos(st).iter().any(|t| t.key == key) {
+            append_notify_log(ctx, "截止提醒", body, "skipped:not-pending");
+            return;
+        }
+        send_locked(ctx, st, "截止提醒", body, &tag);
+    });
+}
+
+/// 发送每日小结：锁内用最新 state 重算待办数，为 0 则不发。
+pub fn notify_digest(ctx: &Ctx) {
+    store::with_state(&ctx.state_path, |st| {
+        if !notifications_enabled(st) {
+            append_notify_log(ctx, "今日待办小结", "", "disabled-by-settings");
+            return;
+        }
+        let pending = model::official_pending_count(st);
+        if pending == 0 {
+            append_notify_log(ctx, "今日待办小结", "", "skipped:no-pending");
+            return;
+        }
+        let body = format!("还有 {} 项官方待办未完成，记得安排时间处理。", pending);
+        send_locked(ctx, st, "今日待办小结", &body, toast::TAG_DIGEST);
+    });
+}
+
+/// 发送「有新的待办」：发送前在锁内按最新 state 过滤掉已忽略/已不存在的待办。
+pub fn notify_new_pending(ctx: &Ctx, fresh: &[model::OfficialTodo]) {
+    store::with_state(&ctx.state_path, |st| {
+        if !notifications_enabled(st) {
+            append_notify_log(ctx, "有新的待办", "", "disabled-by-settings");
+            return;
+        }
+        let ign = model::ignored_keys(st);
+        let pending: HashSet<String> = model::official_todos(st)
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        let remaining: Vec<&model::OfficialTodo> = fresh
+            .iter()
+            .filter(|t| !ign.contains(&t.key) && pending.contains(&t.key))
+            .collect();
+        if remaining.is_empty() {
+            append_notify_log(ctx, "有新的待办", "", "skipped:ignored");
+            return;
+        }
+        let head: Vec<&str> = remaining.iter().take(3).map(|t| t.title.as_str()).collect();
+        let body = format!("新增 {} 项待办：{}", remaining.len(), head.join("、"));
+        send_locked(ctx, st, "有新的待办", &body, toast::TAG_NEW_PENDING);
+    });
+}
+
+/// 用户忽略待办时清理通知中心里可能仍残留的相关 Toast。
+pub fn clear_ignored_todo_toasts(key: &str) {
+    toast::clear_for_todo(key);
 }
 
 fn append_notify_log(ctx: &Ctx, title: &str, body: &str, result: &str) {
@@ -48,93 +106,97 @@ fn parse_hhmm(s: &str) -> Option<(i64, i64)> {
     Some((h, m))
 }
 
-/// 检查截止提醒与每日小结；更新 meta 去重后落库。
-pub fn check_reminders(ctx: &Ctx) {
-    let st = store::load_state(&ctx.state_path);
-    let settings = st.get("settings").cloned().unwrap_or(Value::Null);
-    let notifications = settings
-        .get("notifications")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(true);
-    if !notifications {
-        return;
-    }
-    let now = now_ms();
-    let lead_hours = settings
-        .get("deadlineLeadHours")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(72);
+enum PendingNotice {
+    Deadline { key: String, body: String },
+    Digest,
+}
 
-    // 截止提醒
-    let due = model::deadlines_within(&st, lead_hours, now);
-    let notified: HashMap<String, i64> = st
-        .get("meta")
-        .and_then(|m| m.get("notifiedDeadlines"))
-        .and_then(|x| x.as_object())
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect())
-        .unwrap_or_default();
-    let mut new_notified: Vec<(String, String, i64)> = Vec::new();
-    for t in &due {
-        if !notified.contains_key(&t.key) {
-            if let Some(d) = t.deadline_ms {
-                let remain_h = ((d - now) as f64 / 3_600_000.0).max(0.0);
-                let body = format!(
-                    "「{}」（{}）将于约 {:.1} 小时后截止",
-                    t.title, t.course_name, remain_h
-                );
-                new_notified.push((t.key.clone(), body, d));
-            }
-        }
-    }
-
-    // 每日小结
+/// 每日小结是否到点：开关开启、今天未发过、已过设定时间，且当前未忽略官方待办数 > 0。
+pub(crate) fn digest_is_due(st: &Value, settings: &Value, last_digest: &str, now: i64) -> bool {
     let daily_on = settings
         .get("daily_digest")
         .and_then(|x| x.as_bool())
         .or_else(|| settings.get("dailyDigest").and_then(|x| x.as_bool()))
         .unwrap_or(true);
+    if !daily_on || last_digest == asia_date(now) {
+        return false;
+    }
     let digest_time = settings
         .get("digestTime")
         .and_then(|x| x.as_str())
-        .unwrap_or("20:00")
-        .to_string();
-    let last_digest = st
-        .get("meta")
-        .and_then(|m| m.get("lastDigestDate"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let today = asia_date(now);
-    let mut digest_due = false;
-    if daily_on && last_digest != today {
-        if let Some((h, m)) = parse_hhmm(&digest_time) {
-            let (nh, nm) = asia_hour_min(now);
-            let now_min = (nh as i64) * 60 + (nm as i64);
-            let target = h * 60 + m;
-            let pending = model::official_pending_count(&st);
-            if now_min >= target && pending > 0 {
-                digest_due = true;
+        .unwrap_or("20:00");
+    let Some((h, m)) = parse_hhmm(digest_time) else {
+        return false;
+    };
+    let (nh, nm) = asia_hour_min(now);
+    let now_min = (nh as i64) * 60 + (nm as i64);
+    let target = h * 60 + m;
+    now_min >= target && model::official_pending_count(st) > 0
+}
+
+/// 检查截止提醒与每日小结：在 store 锁内基于最新 state 原子判定并写 meta 去重，
+/// 发送阶段还会在锁内按最新 state 逐条复核 ignored / 待办数。
+pub fn check_reminders(ctx: &Ctx) {
+    let now = now_ms();
+    let mut notices: Vec<PendingNotice> = Vec::new();
+    let _ = store::mutate_checked(&ctx.state_path, |st| {
+        if !notifications_enabled(st) {
+            return false;
+        }
+        let settings = st.get("settings").cloned().unwrap_or(Value::Null);
+        let lead_hours = settings
+            .get("deadlineLeadHours")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(72);
+
+        // 截止提醒
+        let due = model::deadlines_within(st, lead_hours, now);
+        let notified: HashMap<String, i64> = st
+            .get("meta")
+            .and_then(|m| m.get("notifiedDeadlines"))
+            .and_then(|x| x.as_object())
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect())
+            .unwrap_or_default();
+        let mut new_notified: Vec<(String, String)> = Vec::new();
+        for t in &due {
+            if !notified.contains_key(&t.key) {
+                if let Some(d) = t.deadline_ms {
+                    let remain_h = ((d - now) as f64 / 3_600_000.0).max(0.0);
+                    let body = format!(
+                        "「{}」（{}）将于约 {:.1} 小时后截止",
+                        t.title, t.course_name, remain_h
+                    );
+                    new_notified.push((t.key.clone(), body));
+                }
             }
         }
-    }
 
-    if new_notified.is_empty() && !digest_due {
-        return;
-    }
+        // 每日小结
+        let last_digest = st
+            .get("meta")
+            .and_then(|m| m.get("lastDigestDate"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let today = asia_date(now);
+        let digest_due = digest_is_due(st, &settings, &last_digest, now);
 
-    // 落库 meta
-    let mut need_save = false;
-    let _ = store::mutate(&ctx.state_path, |s| {
-        let meta = s
+        if new_notified.is_empty() && !digest_due {
+            return false;
+        }
+
+        // 落库 meta（同锁内基于最新状态，避免覆盖并发 ignore 对通知基线的修改）
+        let meta = st
             .as_object_mut()
             .map(|o| o.entry("meta").or_insert(json!({})));
         if let Some(meta) = meta.and_then(|m| m.as_object_mut()) {
             if !new_notified.is_empty() {
-                let nd = meta
-                    .entry("notifiedDeadlines")
-                    .or_insert(json!({}));
+                let nd = meta.entry("notifiedDeadlines").or_insert(json!({}));
+                if !nd.is_object() {
+                    *nd = json!({});
+                }
                 if let Some(nd) = nd.as_object_mut() {
-                    for (k, _, _) in &new_notified {
+                    for (k, _) in &new_notified {
                         nd.insert(k.clone(), json!(now));
                     }
                 }
@@ -143,21 +205,21 @@ pub fn check_reminders(ctx: &Ctx) {
                 meta.insert("lastDigestDate".to_string(), json!(today));
             }
         }
-        need_save = true;
+        for (key, body) in new_notified {
+            notices.push(PendingNotice::Deadline { key, body });
+        }
+        if digest_due {
+            notices.push(PendingNotice::Digest);
+        }
+        true
     });
-    let _ = need_save;
 
-    // 发送通知
-    for (_, body, _) in &new_notified {
-        notify(ctx, "截止提醒", body);
-    }
-    if digest_due {
-        let pending = model::official_pending_count(&st);
-        notify(
-            ctx,
-            "今日待办小结",
-            &format!("还有 {} 项官方待办未完成，记得安排时间处理。", pending),
-        );
+    // 发送阶段：notify_deadline / notify_digest 在 store 锁内按最新 state 再校验一次
+    for n in notices {
+        match n {
+            PendingNotice::Deadline { key, body } => notify_deadline(ctx, &key, &body),
+            PendingNotice::Digest => notify_digest(ctx),
+        }
     }
 }
 
@@ -211,4 +273,70 @@ pub fn start_scheduler(app: tauri::AppHandle) {
 pub fn badge_count(ctx: &Ctx) -> usize {
     let st = store::load_state(&ctx.state_path);
     model::official_pending_count(&st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_one_assignment(ignored: &[&str]) -> Value {
+        json!({
+            "ignored": ignored,
+            "platforms": {
+                "yuketang": {
+                    "courses": [{
+                        "courseId": "40000000",
+                        "name": "示例课程",
+                        "assignments": [{
+                            "id": "40000137",
+                            "name": "作业一",
+                            "completed": false,
+                            "deadlineIsDefault": false,
+                            "deadlineMs": 1800000000000_i64
+                        }],
+                        "discussions": []
+                    }]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn digest_requires_unignored_pending_and_schedule() {
+        let settings = json!({ "dailyDigest": true, "digestTime": "00:00" });
+        let now = 1_800_000_000_000_i64;
+        let st = state_with_one_assignment(&[]);
+        assert!(
+            digest_is_due(&st, &settings, "", now),
+            "有未忽略待办且到点应发小结"
+        );
+        let today = asia_date(now);
+        assert!(
+            !digest_is_due(&st, &settings, &today, now),
+            "同一天已发过不应重复"
+        );
+        // 唯一待办被忽略 → 官方待办数为 0，绝不能发「还有 0 项…」
+        let only_ignored = state_with_one_assignment(&["yt:assignment:40000000:40000137"]);
+        assert!(!digest_is_due(&only_ignored, &settings, "", now));
+        // 关闭每日小结
+        let off = json!({ "dailyDigest": false, "digestTime": "00:00" });
+        assert!(!digest_is_due(&st, &off, "", now));
+    }
+
+    #[test]
+    fn ignored_todo_is_excluded_from_deadline_candidates() {
+        let deadline = 1_800_000_000_000_i64;
+        let now = deadline - 3_600_000; // 截止前 1 小时
+        let st = state_with_one_assignment(&[]);
+        let due = model::deadlines_within(&st, 72, now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].key, "yt:assignment:40000000:40000137");
+
+        let ignored = state_with_one_assignment(&["yt:assignment:40000000:40000137"]);
+        assert!(
+            model::deadlines_within(&ignored, 72, now).is_empty(),
+            "已忽略待办不应进入截止提醒候选"
+        );
+        assert!(model::new_pending(&ignored).is_empty(), "已忽略待办不应被当成新增待办");
+    }
 }

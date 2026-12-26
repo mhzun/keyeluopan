@@ -26,6 +26,8 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        #[cfg(windows)]
+        focus_native_foreground(&w);
         return;
     }
     // CAS 抢占重建权：并发调用直接返回（第一个正在重建）
@@ -51,10 +53,52 @@ pub fn show_main_window(app: &AppHandle) {
             .background_color(Color(0x0f, 0x18, 0x15, 0xff))
             .build();
         REBUILDING.store(false, Ordering::SeqCst);
-        if let Err(e) = result {
-            eprintln!("failed to rebuild main window: {e}");
+        match result {
+            Ok(w) => {
+                // 重建后同样显示并聚焦（点击通知/托盘打开后台微后端时把界面带到前台）
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+                #[cfg(windows)]
+                focus_native_foreground(&w);
+            }
+            Err(e) => eprintln!("failed to rebuild main window: {e}"),
         }
     });
+}
+
+/// Windows 前台抢占：从托盘/通知回调线程唤出窗口时，仅靠 Tauri 的 set_focus 可能受
+/// 前台锁限制不置顶；这里短暂附加到当前前台线程输入队列再 SetForegroundWindow。
+#[cfg(windows)]
+fn focus_native_foreground(w: &tauri::WebviewWindow) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
+    };
+    let Ok(hwnd) = w.hwnd() else {
+        return;
+    };
+    let raw = hwnd.0 as *mut core::ffi::c_void;
+    unsafe {
+        let _ = ShowWindow(raw, SW_RESTORE);
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        };
+        let cur_thread = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != cur_thread {
+            let _ = AttachThreadInput(cur_thread, fg_thread, 1);
+            let _ = BringWindowToTop(raw);
+            let _ = SetForegroundWindow(raw);
+            let _ = AttachThreadInput(cur_thread, fg_thread, 0);
+        } else {
+            let _ = BringWindowToTop(raw);
+            let _ = SetForegroundWindow(raw);
+        }
+    }
 }
 
 /// 创建托盘图标与菜单。TrayIcon 必须长期持有（manage 进状态），否则会被回收导致图标消失。

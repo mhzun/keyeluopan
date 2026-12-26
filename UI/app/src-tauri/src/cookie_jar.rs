@@ -146,6 +146,15 @@ impl CookieJar {
         self.live_cookies_for(url).iter().any(|c| c.name == name)
     }
 
+    /// 内部诊断用：读取 url 当前有效 cookie 的 (value, expires) 快照。
+    /// 仅用于对比请求前后会话是否被本次响应新下发/轮换；调用方绝不能把 value 写入日志。
+    pub fn live_cookie_snapshot(&self, url: &str, name: &str) -> Option<(String, Option<i64>)> {
+        self.live_cookies_for(url)
+            .into_iter()
+            .find(|c| c.name == name)
+            .map(|c| (c.value.clone(), c.expires))
+    }
+
     fn domain_variants_overlap(a: &str, b: &str) -> bool {
         let a = a.trim_start_matches('.').to_ascii_lowercase();
         let b = b.trim_start_matches('.').to_ascii_lowercase();
@@ -395,6 +404,28 @@ mod tests {
         assert_eq!(count_name(&jar.cookies, "sessionid"), 0);
         assert!(!jar.has_live_cookie(url, "sessionid"));
         assert!(jar.header_for(url).is_none());
+    }
+
+    #[test]
+    fn live_cookie_snapshot_reports_value_and_expiry_for_rotation_checks() {
+        let mut jar = tmp_jar("snapshot");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        assert!(jar.live_cookie_snapshot(url, "sessionid").is_none());
+
+        jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-snap; Path=/; Max-Age=1209600; Secure; HttpOnly"]),
+        );
+        let (value, expires) = jar
+            .live_cookie_snapshot(url, "sessionid")
+            .expect("live sessionid should be readable internally");
+        assert_eq!(value, "fixture-snap");
+        let ttl = (expires.expect("expiry should be stored") - now_ms()) / 1000;
+        assert!(ttl > 1_209_500 && ttl <= 1_209_600, "14 天 TTL 应被保留，实际 {}s", ttl);
+
+        // 过期 cookie 不算 live 快照
+        jar.cookies[0].expires = Some(now_ms() - 1000);
+        assert!(jar.live_cookie_snapshot(url, "sessionid").is_none());
     }
 
     #[test]

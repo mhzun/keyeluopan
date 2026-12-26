@@ -5,11 +5,23 @@ use crate::util::now_ms;
 use crate::{Ctx, Platform};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 const YT_USERINFO_URL: &str = "https://www.yuketang.cn/v2/api/web/userinfo";
 const YT_WEB_LOGIN_URL: &str = "https://www.yuketang.cn/pc/web_login";
+/// 与官方网页 `/pc/web_login` 同口径：JSON 字符串 body，但 Content-Type 是 form-urlencoded。
+const YT_WEB_LOGIN_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=UTF-8";
+/// 同一份失效凭据 10 分钟内不重复尝试 /pc/web_login，避免并发/高频同步反复打 401。
+const RENEW_FAIL_BACKOFF_MS: i64 = 10 * 60_000;
+/// `/pc/web_login` 成功后服务端下发的长期 sessionid 应约 14 天（1209600s）。
+const YT_LONG_SESSION_TTL_SECS: i64 = 1_209_600;
+
+/// 最近一次续期失败记录：(凭据指纹, 失败时间)。指纹只存内存，绝不写日志。
+static RENEW_FAILED: Mutex<Option<(u64, i64)>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct LoginSession {
@@ -122,21 +134,94 @@ fn yt_web_login_body(creds: &YuketangRenew) -> Value {
     }
 }
 
-/// 单次 POST /pc/web_login；返回 (是否下发/已有 sessionid, 响应摘要)。
-async fn post_yt_web_login(ctx: &Ctx, label: &str, content_type: &str, body: Vec<u8>) -> (bool, String) {
-    let headers = vec![
-        ("Content-Type".to_string(), content_type.to_string()),
-        ("Accept".to_string(), "application/json".to_string()),
+type SessionSnap = (String, Option<i64>);
+
+/// 官方网页登录协议头：X-Client=web（不是 App 的 h5）、Xt-Agent=h5、xtbz=ykt，
+/// jQuery $.ajax 默认带 X-Requested-With；body 为 JSON 字符串但 Content-Type 用 form-urlencoded。
+fn yt_web_login_headers() -> Vec<(String, String)> {
+    vec![
+        (
+            "Content-Type".to_string(),
+            YT_WEB_LOGIN_CONTENT_TYPE.to_string(),
+        ),
+        ("Accept".to_string(), "*/*".to_string()),
         ("xtbz".to_string(), "ykt".to_string()),
-        ("X-Client".to_string(), "h5".to_string()),
+        ("X-Client".to_string(), "web".to_string()),
         ("Xt-Agent".to_string(), "h5".to_string()),
         ("Origin".to_string(), "https://www.yuketang.cn".to_string()),
-        (
-            "Referer".to_string(),
-            "https://www.yuketang.cn/web/".to_string(),
-        ),
+        ("Referer".to_string(), "https://www.yuketang.cn/web".to_string()),
         ("X-Requested-With".to_string(), "XMLHttpRequest".to_string()),
-    ];
+    ]
+}
+
+/// 本次响应是否新下发/轮换了 sessionid（对比请求前后快照，仅看元数据，不记录 value）。
+/// 兼容服务端换值，以及同一值但过期时间被显著延长（如 12h → 14d）的情况。
+fn session_newly_issued(before: Option<&SessionSnap>, after: Option<&SessionSnap>) -> bool {
+    match after {
+        None => false,
+        Some((after_value, after_exp)) => match before {
+            None => true,
+            Some((before_value, before_exp)) => {
+                if before_value != after_value {
+                    return true;
+                }
+                match (before_exp, after_exp) {
+                    (Some(b), Some(a)) => *a - *b >= 60_000,
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+            }
+        },
+    }
+}
+
+fn session_ttl_secs(snap: Option<&SessionSnap>, now: i64) -> Option<i64> {
+    snap.and_then(|(_, expires)| expires.map(|e| ((e - now) / 1000).max(0)))
+}
+
+fn creds_fingerprint(creds: &YuketangRenew) -> u64 {
+    let mut h = DefaultHasher::new();
+    creds.user_id.hash(&mut h);
+    0xffu8.hash(&mut h);
+    creds.auth.hash(&mut h);
+    h.finish()
+}
+
+fn renew_backoff_active(last: Option<(u64, i64)>, fp: u64, now: i64) -> bool {
+    matches!(last, Some((f, t)) if f == fp && now >= t && now - t < RENEW_FAIL_BACKOFF_MS)
+}
+
+fn last_renew_failure() -> Option<(u64, i64)> {
+    RENEW_FAILED.lock().ok().and_then(|g| *g)
+}
+
+fn record_renew_failure(fp: u64, now: i64) {
+    if let Ok(mut g) = RENEW_FAILED.lock() {
+        *g = Some((fp, now));
+    }
+}
+
+fn clear_renew_failure() {
+    if let Ok(mut g) = RENEW_FAILED.lock() {
+        *g = None;
+    }
+}
+
+struct WebLoginOutcome {
+    /// 本次响应是否真正下发/轮换了 sessionid（而非沿用旧的 12h 会话）
+    new_session: bool,
+    ttl_secs: Option<i64>,
+    summary: String,
+}
+
+/// 单次 POST /pc/web_login（官方口径，不重试）；成功后以响应是否新下发 sessionid 判定，
+/// 不再用「jar 里是否已有 sessionid」以免旧的 12h 会话导致误判成功。
+async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
+    let before: Option<SessionSnap> = http::jar_of(ctx, Platform::Yuketang)
+        .lock()
+        .ok()
+        .and_then(|j| j.live_cookie_snapshot(YT_USERINFO_URL, "sessionid"));
+    let headers = yt_web_login_headers();
     match http::request(
         ctx,
         Platform::Yuketang,
@@ -148,6 +233,14 @@ async fn post_yt_web_login(ctx: &Ctx, label: &str, content_type: &str, body: Vec
     .await
     {
         Ok(resp) => {
+            let now = now_ms();
+            let after: Option<SessionSnap> = http::jar_of(ctx, Platform::Yuketang)
+                .lock()
+                .ok()
+                .and_then(|j| j.live_cookie_snapshot(YT_USERINFO_URL, "sessionid"));
+            let new_session = session_newly_issued(before.as_ref(), after.as_ref());
+            let ttl_secs = session_ttl_secs(after.as_ref(), now);
+            let has_sid = after.is_some();
             let ct = resp
                 .content_type
                 .split(';')
@@ -166,13 +259,8 @@ async fn post_yt_web_login(ctx: &Ctx, label: &str, content_type: &str, body: Vec
                                 .map(|c| c == 0 || c == 200)
                         })
                 });
-            let has_sid = http::jar_of(ctx, Platform::Yuketang)
-                .lock()
-                .map(|j| j.has_live_cookie(YT_USERINFO_URL, "sessionid"))
-                .unwrap_or(false);
             let summary = format!(
-                "POST /pc/web_login[{}] => http {} ct={} body_ok={} sessionid={}",
-                label,
+                "POST /pc/web_login => http {} ct={} body_ok={} new_session={} sessionid={} ttl={}",
                 resp.status,
                 if ct.is_empty() { "-" } else { &ct },
                 match body_ok {
@@ -180,14 +268,30 @@ async fn post_yt_web_login(ctx: &Ctx, label: &str, content_type: &str, body: Vec
                     Some(false) => "false",
                     None => "-",
                 },
+                if new_session { "yes" } else { "no" },
                 if has_sid { "yes" } else { "no" },
+                ttl_secs
+                    .map(|s| format!("{}s", s))
+                    .unwrap_or_else(|| "-".to_string()),
             );
-            (has_sid, summary)
+            WebLoginOutcome {
+                new_session,
+                ttl_secs,
+                summary,
+            }
         }
-        Err(e) => (
-            false,
-            format!("POST /pc/web_login[{}] failed: {}", label, e),
-        ),
+        Err(e) => {
+            let now = now_ms();
+            let after: Option<SessionSnap> = http::jar_of(ctx, Platform::Yuketang)
+                .lock()
+                .ok()
+                .and_then(|j| j.live_cookie_snapshot(YT_USERINFO_URL, "sessionid"));
+            WebLoginOutcome {
+                new_session: false,
+                ttl_secs: session_ttl_secs(after.as_ref(), now),
+                summary: format!("POST /pc/web_login failed: {}", e),
+            }
+        }
     }
 }
 
@@ -222,9 +326,9 @@ fn extract_yt_renew(v: &Value) -> Option<YuketangRenew> {
 }
 
 /// 用保存的 UserID/Auth 调 POST /pc/web_login 换新的 sessionid 并验证可用。
-/// 先按官方登录页口径（JSON body + form-urlencoded Content-Type），每次尝试后都用
-/// userinfo 验证；失败再以 application/json 重试（避免旧 sessionid 残留导致误判成功）。
-async fn renew_yuketang_session(ctx: &Ctx) -> bool {
+/// 只发一次官方口径请求（不再用 application/json 重试）；以本次响应是否新下发/轮换
+/// sessionid 判定成功，避免旧的 12h 会话造成误判。同一份凭据失败后 10 分钟内退避。
+async fn renew_yuketang_session_ex(ctx: &Ctx, force: bool) -> bool {
     let creds = match load_yt_renew(ctx) {
         Some(c) => c,
         None => {
@@ -232,31 +336,61 @@ async fn renew_yuketang_session(ctx: &Ctx) -> bool {
             return false;
         }
     };
+    let fp = creds_fingerprint(&creds);
+    let now = now_ms();
+    if !force && renew_backoff_active(last_renew_failure(), fp, now) {
+        yt_log(ctx, "renew skipped: same credential failed within 10min backoff");
+        return false;
+    }
     let body_val = yt_web_login_body(&creds);
     let body_bytes = match serde_json::to_vec(&body_val) {
         Ok(b) => b,
         Err(_) => return false,
     };
-    let attempts = [
-        ("form", "application/x-www-form-urlencoded; charset=UTF-8"),
-        ("json", "application/json; charset=UTF-8"),
-    ];
-    for (label, ct) in attempts {
-        let (has_sid, summary) = post_yt_web_login(ctx, label, ct, body_bytes.clone()).await;
-        yt_log(ctx, &summary);
-        if has_sid && yuketang_logged_in(ctx).await {
-            yt_log(ctx, &format!("renew verified via [{}] attempt", label));
-            return true;
-        }
+    let outcome = post_yt_web_login(ctx, body_bytes).await;
+    yt_log(ctx, &outcome.summary);
+    if outcome.new_session && yuketang_logged_in(ctx).await {
+        clear_renew_failure();
+        let ttl = outcome.ttl_secs.unwrap_or(-1);
+        let long_lived = outcome
+            .ttl_secs
+            .map(|s| s >= YT_LONG_SESSION_TTL_SECS / 2)
+            .unwrap_or(false);
+        yt_log(
+            ctx,
+            &format!(
+                "renew verified: /pc/web_login issued new sessionid (ttl={}s long_lived={})",
+                ttl,
+                if long_lived { "yes" } else { "no" }
+            ),
+        );
+        return true;
+    }
+    record_renew_failure(fp, now_ms());
+    if outcome.new_session {
+        yt_log(
+            ctx,
+            "renew failed: new sessionid issued but userinfo verification failed",
+        );
     }
     false
 }
 
-/// 扫码确认成功后：保存续期凭据并确保 sessionid 已落 jar（必要时用 /pc/web_login 换取）。
+async fn renew_yuketang_session(ctx: &Ctx) -> bool {
+    renew_yuketang_session_ex(ctx, false).await
+}
+
+/// 扫码确认成功后：保存续期凭据，并**立即**用 UserID/Auth 调 /pc/web_login 换取官方网页端
+/// 长期 sessionid（约 14 天滑动续期）。扫码响应自带的 sessionid 只有约 12h，不能当作长期会话。
+/// 若长期会话建立失败，只要 12h sessionid 仍有效则本次登录可用（并记录明确日志）。
 async fn establish_yt_session_after_login(ctx: &Ctx, response: &Value) -> bool {
+    let mut have_creds = false;
     match extract_yt_renew(response) {
         Some(creds) => match save_yt_renew(ctx, &creds) {
-            Ok(()) => yt_log(ctx, "saved renew credential (UserID/Auth)"),
+            Ok(()) => {
+                have_creds = true;
+                yt_log(ctx, "saved renew credential (UserID/Auth)");
+            }
             Err(e) => yt_log(ctx, &format!("save renew credential failed: {}", e)),
         },
         None => yt_log(
@@ -265,21 +399,27 @@ async fn establish_yt_session_after_login(ctx: &Ctx, response: &Value) -> bool {
         ),
     }
     let _guard = ctx.yt_auth_lock.lock().await;
+    if have_creds {
+        yt_log(
+            ctx,
+            "exchanging UserID/Auth via /pc/web_login for long-lived session",
+        );
+        if renew_yuketang_session_ex(ctx, true).await {
+            yt_log(ctx, "long-lived session ready after /pc/web_login");
+            return true;
+        }
+    } else {
+        yt_log(ctx, "skip /pc/web_login exchange: no saved UserID/Auth");
+    }
     if yuketang_logged_in(ctx).await {
-        yt_log(ctx, "session cookie ready after QR confirm");
+        yt_log(
+            ctx,
+            "long-lived session setup failed; falling back to short-lived sessionid from app-web-login",
+        );
         return true;
     }
-    yt_log(
-        ctx,
-        "no usable session after QR confirm; exchanging UserID/Auth via /pc/web_login",
-    );
-    if renew_yuketang_session(ctx).await {
-        yt_log(ctx, "session cookie ready after /pc/web_login exchange");
-        true
-    } else {
-        yt_log(ctx, "session still not ready after login");
-        false
-    }
+    yt_log(ctx, "session still not ready after login");
+    false
 }
 
 /// 雨课堂登录态预检（同步前 / 保活心跳 / 点登录时调用）：
@@ -864,5 +1004,90 @@ mod tests {
         };
         let s = yt_web_login_body(&non_numeric);
         assert!(s.get("UserID").map(|x| x.is_string()).unwrap_or(false));
+    }
+
+    #[test]
+    fn web_login_headers_match_official_browser_protocol() {
+        let headers = yt_web_login_headers();
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("X-Client"), Some("web"), "官网页 X-Client 必须是 web 而非 h5");
+        assert_eq!(get("Xt-Agent"), Some("h5"));
+        assert_eq!(get("xtbz"), Some("ykt"));
+        assert_eq!(get("X-Requested-With"), Some("XMLHttpRequest"));
+        assert_eq!(get("Origin"), Some("https://www.yuketang.cn"));
+        assert_eq!(get("Referer"), Some("https://www.yuketang.cn/web"));
+        assert!(get("Content-Type")
+            .unwrap_or("")
+            .starts_with("application/x-www-form-urlencoded"));
+    }
+
+    #[test]
+    fn session_newly_issued_detects_rotation_not_old_cookie() {
+        let snap = |v: &str, exp: Option<i64>| (v.to_string(), exp);
+        // 之前无有效 sessionid（缺失或已过期），响应后有了 → 新下发
+        assert!(session_newly_issued(None, Some(&snap("a", Some(2_000)))));
+        // 响应后没有 → 不算
+        assert!(!session_newly_issued(Some(&snap("a", Some(1_000))), None));
+        assert!(!session_newly_issued(None, None));
+        // 旧的 12h 会话还在，响应没有轮换 → 绝不能误判成功
+        assert!(!session_newly_issued(
+            Some(&snap("old-12h", Some(1_000_000))),
+            Some(&snap("old-12h", Some(1_000_000)))
+        ));
+        // 下发新值 → 成功
+        assert!(session_newly_issued(
+            Some(&snap("old-12h", Some(1_000_000))),
+            Some(&snap("new-14d", Some(1_000_000)))
+        ));
+        // 同一值但过期时间显著延长（12h → 14d）→ 成功
+        assert!(session_newly_issued(
+            Some(&snap("sid", Some(1_000_000_000))),
+            Some(&snap("sid", Some(1_000_000_000 + 1_209_600_000)))
+        ));
+        // 同一值、过期仅微小差异 → 不算轮换
+        assert!(!session_newly_issued(
+            Some(&snap("sid", Some(1_000_000_000))),
+            Some(&snap("sid", Some(1_000_030_000)))
+        ));
+    }
+
+    #[test]
+    fn renew_backoff_is_scoped_to_credential_and_window() {
+        let t0 = 1_000_000_i64;
+        let fp_a = creds_fingerprint(&YuketangRenew {
+            user_id: "42".into(),
+            auth: "fixture-a".into(),
+        });
+        let fp_b = creds_fingerprint(&YuketangRenew {
+            user_id: "42".into(),
+            auth: "fixture-b".into(),
+        });
+        assert_ne!(fp_a, fp_b);
+        assert_eq!(
+            fp_a,
+            creds_fingerprint(&YuketangRenew {
+                user_id: "42".into(),
+                auth: "fixture-a".into(),
+            })
+        );
+        assert!(renew_backoff_active(Some((fp_a, t0)), fp_a, t0 + 1));
+        assert!(renew_backoff_active(
+            Some((fp_a, t0)),
+            fp_a,
+            t0 + RENEW_FAIL_BACKOFF_MS - 1
+        ));
+        assert!(!renew_backoff_active(
+            Some((fp_a, t0)),
+            fp_a,
+            t0 + RENEW_FAIL_BACKOFF_MS
+        ));
+        // 换了一份新凭据（重新扫码）不受旧凭据退避影响
+        assert!(!renew_backoff_active(Some((fp_a, t0)), fp_b, t0 + 1));
+        assert!(!renew_backoff_active(None, fp_a, t0));
     }
 }

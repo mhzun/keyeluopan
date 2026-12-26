@@ -1,6 +1,6 @@
 [package]
 name = "homework-compass-app"
-version = "0.3.2"
+version = "0.3.3"
 description = "Homework Compass - Yuketang & Chaoxing homework dashboard (Tauri 2 backend)"
 authors = ["Mohuanzun"]
 edition = "2021"
@@ -27,8 +27,9 @@ tauri-plugin-autostart = "2"
 tokio = { version = "1", features = ["time", "sync", "rt", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 winreg = "0.56"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

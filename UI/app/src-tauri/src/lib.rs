@@ -8,6 +8,7 @@ mod model;
 mod remind;
 mod store;
 mod sync;
+mod toast;
 mod tray;
 mod update;
 mod util;
@@ -120,7 +121,10 @@ fn get_state(state: tauri::State<'_, Ctx>) -> Value {
 
 #[tauri::command]
 fn ignore_todo(state: tauri::State<'_, Ctx>, key: String) -> Result<Value, String> {
-    store::ignore_todo(&state.state_path, &key)
+    let updated = store::ignore_todo(&state.state_path, &key)?;
+    // 忽略后立即清理通知中心里仍可能残留的该任务提醒/汇总通知
+    remind::clear_ignored_todo_toasts(&key);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -519,6 +523,138 @@ mod tests {
         assert_eq!(model::official_pending_count(&after), 3, "忽略后应剩 3");
         let after2 = store::restore_todo(&p, key).unwrap();
         assert_eq!(model::official_pending_count(&after2), 4, "恢复后应回 4");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ignore_clears_reminder_meta_and_restore_rebaselines() {
+        let p = tmp_state_path("ignore_meta");
+        let key = "yt:assignment:40000000:40000137";
+        let deadline = 1_800_000_000_000_i64;
+        let mut st = synthetic_state();
+        st["knownPending"] = json!([
+            "yt:assignment:40000000:40000137",
+            "cx:work:40000685:40000822"
+        ]);
+        st["meta"]["notifiedDeadlines"] =
+            json!({ "yt:assignment:40000000:40000137": 1_790_000_000_000_i64 });
+        store::save_state(&p, &st).unwrap();
+
+        // 忽略前：该待办在截止提醒候选内
+        let before = store::load_state(&p);
+        let due_before = model::deadlines_within(&before, 72, deadline - 3_600_000);
+        assert!(due_before.iter().any(|t| t.key == key));
+
+        let after = store::ignore_todo(&p, key).unwrap();
+        assert!(model::ignored_keys(&after).contains(key));
+        assert!(
+            after["meta"]["notifiedDeadlines"].get(key).is_none(),
+            "忽略后应清除截止提醒去重记录"
+        );
+        assert!(
+            !after["knownPending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some(key)),
+            "忽略后应从 knownPending 基线移除"
+        );
+        assert!(
+            !model::deadlines_within(&after, 72, deadline - 3_600_000)
+                .iter()
+                .any(|t| t.key == key),
+            "忽略后不应再进入截止提醒候选"
+        );
+
+        let restored = store::restore_todo(&p, key).unwrap();
+        assert!(!model::ignored_keys(&restored).contains(key));
+        assert!(restored["meta"]["notifiedDeadlines"].get(key).is_none());
+        assert!(
+            restored["knownPending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some(key)),
+            "恢复当前官方待办应加回 knownPending，避免被当成新增待办"
+        );
+        assert!(
+            !model::new_pending(&restored).iter().any(|t| t.key == key),
+            "恢复后不应被误判为新增待办"
+        );
+        // 恢复且去重记录已清 → 仍临近截止，可再次进入提醒候选
+        assert!(model::deadlines_within(&restored, 72, deadline - 3_600_000)
+            .iter()
+            .any(|t| t.key == key));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn restore_non_official_key_does_not_enter_baseline() {
+        let p = tmp_state_path("restore_unknown");
+        store::save_state(&p, &synthetic_state()).unwrap();
+        let key = "yt:assignment:49999999:49999999";
+        store::ignore_todo(&p, key).unwrap();
+        let restored = store::restore_todo(&p, key).unwrap();
+        let kp = restored["knownPending"].as_array().cloned().unwrap_or_default();
+        assert!(!kp.iter().any(|x| x.as_str() == Some(key)));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn concurrent_ignores_are_not_lost_by_state_mutations() {
+        let p = tmp_state_path("concurrent_ignore");
+        let keys = [
+            "yt:assignment:40000000:40000137",
+            "yt:discussion:40000000:40000411",
+            "cx:work:40000685:40000822",
+            "cx:discussion:40000685:40000959",
+        ];
+        let mut st = synthetic_state();
+        st["knownPending"] = json!(keys);
+        let mut nd = serde_json::Map::new();
+        for k in keys {
+            nd.insert(k.to_string(), json!(1_790_000_000_000_i64));
+        }
+        st["meta"]["notifiedDeadlines"] = Value::Object(nd);
+        store::save_state(&p, &st).unwrap();
+
+        // 模拟并发：4 个忽略操作 + 一个仍在进行的写库（mutate）
+        let handles: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                let p = p.clone();
+                let k = k.to_string();
+                std::thread::spawn(move || {
+                    store::ignore_todo(&p, &k).unwrap();
+                })
+            })
+            .collect();
+        let p2 = p.clone();
+        let writer = std::thread::spawn(move || {
+            store::mutate(&p2, |s| {
+                if let Some(o) = s.as_object_mut() {
+                    o.insert("note".into(), json!("concurrent-write"));
+                }
+            })
+            .unwrap();
+        });
+        for h in handles {
+            h.join().unwrap();
+        }
+        writer.join().unwrap();
+
+        let after = store::load_state(&p);
+        assert_eq!(model::ignored_keys(&after).len(), 4, "并发忽略不能丢失");
+        assert_eq!(model::official_pending_count(&after), 0);
+        assert!(
+            after["knownPending"].as_array().unwrap().is_empty(),
+            "忽略项不应留在基线"
+        );
+        assert!(
+            after["meta"]["notifiedDeadlines"].as_object().unwrap().is_empty(),
+            "并发写库不应把已清理的提醒去重记录写回来"
+        );
+        assert_eq!(after["note"], "concurrent-write");
         let _ = std::fs::remove_file(&p);
     }
 

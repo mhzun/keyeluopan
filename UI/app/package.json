@@ -1,7 +1,7 @@
 {
   "name": "homework-compass-app",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "author": "Mohuanzun",
   "type": "module",
   "scripts": {

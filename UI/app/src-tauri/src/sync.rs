@@ -1621,73 +1621,84 @@ async fn do_sync(ctx: &Ctx, platforms: &[String]) -> Value {
         }
     }
 
-    // 计算新增待办（在写库前，基于合并后的新数据）
-    let old_state = store_load(ctx);
-    let mut new_state = old_state.clone();
-    // 合并平台数据
-    for (p, outcome, err) in &per_platform {
-        match outcome {
-            Some(o) => {
-                let obj = new_state.get_mut("platforms").and_then(|x| x.as_object_mut());
-                if let Some(obj) = obj {
-                    obj.insert(
-                        p.clone(),
-                        json!({
-                            "platform": p,
-                            "account": o.account,
-                            "courses": o.courses,
-                        }),
-                    );
+    // 在 store 锁内基于最新 state 合并平台数据并更新 knownPending 基线：
+    // 保留并发发生的 ignore/restore/settings 修改，且新增待办判定始终使用最新 ignored 集合。
+    let mut fresh: Vec<model::OfficialTodo> = Vec::new();
+    let mut had_baseline = false;
+    let mut persisted = false;
+    let committed = match crate::store::mutate(&ctx.state_path, |cur| {
+        for (p, outcome, err) in &per_platform {
+            match outcome {
+                Some(o) => {
+                    if let Some(obj) = cur.get_mut("platforms").and_then(|x| x.as_object_mut()) {
+                        obj.insert(
+                            p.clone(),
+                            json!({
+                                "platform": p,
+                                "account": o.account,
+                                "courses": o.courses,
+                            }),
+                        );
+                    }
+                    set_source(cur, p, "ok", now, "已同步", &o.warnings);
                 }
-                set_source(&mut new_state, p, "ok", now, "已同步", &o.warnings);
-            }
-            None => {
-                if let Some((login_required, msg)) = err {
-                    let status = if *login_required { "login_required" } else { "error" };
-                    set_source(&mut new_state, p, status, now, msg, &[msg.clone()]);
+                None => {
+                    if let Some((login_required, msg)) = err {
+                        let status = if *login_required { "login_required" } else { "error" };
+                        set_source(cur, p, status, now, msg, &[msg.clone()]);
+                    }
                 }
             }
         }
-    }
-    if let Some(o) = new_state.as_object_mut() {
-        o.insert("syncedAt".into(), json!(now));
-        o.insert("attemptedAt".into(), json!(now));
-        // syncStatus
-        o.insert(
-            "syncStatus".into(),
-            json!({
-                "running": false, "current": null, "message": "同步完成",
-                "startedAt": null, "finishedAt": now, "results": results.clone(),
-            }),
-        );
+        if let Some(o) = cur.as_object_mut() {
+            o.insert("syncedAt".into(), json!(now));
+            o.insert("attemptedAt".into(), json!(now));
+            o.insert(
+                "syncStatus".into(),
+                json!({
+                    "running": false, "current": null, "message": "同步完成",
+                    "startedAt": null, "finishedAt": now, "results": results.clone(),
+                }),
+            );
+        }
+
+        // 新增待办：cur 保留同步前已知基线与最新 ignored，叠加本次采集数据后计算
+        fresh = model::new_pending(cur);
+        let known_before: Vec<String> = cur
+            .get("knownPending")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().map(model::vstr).collect())
+            .unwrap_or_default();
+        had_baseline = !known_before.is_empty();
+
+        // 更新 knownPending 基线为当前「未忽略」的官方待办 key
+        let ign = model::ignored_keys(cur);
+        let mut keys: Vec<String> = model::official_key_list(cur)
+            .into_iter()
+            .filter(|k| !ign.contains(k))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        if let Some(o) = cur.as_object_mut() {
+            o.insert("knownPending".into(), json!(keys));
+        }
+    }) {
+        Ok(st) => {
+            persisted = true;
+            st
+        }
+        Err(e) => {
+            dbg(ctx, &format!("同步结果写库失败：{}", e));
+            store_load(ctx)
+        }
+    };
+
+    // 通知：新增待办（仅在首次有基线之后）；发送前会按最新 state 再次过滤 ignored
+    if persisted && had_baseline && !fresh.is_empty() {
+        crate::remind::notify_new_pending(ctx, &fresh);
     }
 
-    // 新增待办
-    let fresh = model::new_pending(&new_state);
-    let known_before: Vec<String> = old_state
-        .get("knownPending")
-        .and_then(|x| x.as_array())
-        .map(|a| a.iter().map(model::vstr).collect())
-        .unwrap_or_default();
-    // 更新 knownPending 基线为当前官方 key
-    let mut keys = model::official_key_list(&new_state);
-    keys.sort();
-    keys.dedup();
-    if let Some(o) = new_state.as_object_mut() {
-        o.insert("knownPending".into(), json!(keys));
-    }
-
-    // 写库
-    let _ = store_save(ctx, &new_state);
-
-    // 通知：新增待办（仅在首次有基线之后）
-    if !known_before.is_empty() && !fresh.is_empty() {
-        let head: Vec<String> = fresh.iter().take(3).map(|t| t.title.clone()).collect();
-        let body = format!("新增 {} 项待办：{}", fresh.len(), head.join("、"));
-        crate::remind::notify(ctx, "有新的待办", &body);
-    }
-
-    let _ = ctx.app.emit("state_changed", new_state.clone());
+    let _ = ctx.app.emit("state_changed", committed.clone());
 
     json!({
         "ok": any_ok,
@@ -1714,7 +1725,4 @@ fn set_source(state: &mut Value, platform: &str, status: &str, at: i64, message:
 
 fn store_load(ctx: &Ctx) -> Value {
     crate::store::load_state(&ctx.state_path)
-}
-fn store_save(ctx: &Ctx, v: &Value) -> Result<(), String> {
-    crate::store::save_state(&ctx.state_path, v)
 }
