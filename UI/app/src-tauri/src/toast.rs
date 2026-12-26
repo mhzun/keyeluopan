@@ -25,17 +25,18 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// 点击通知后的跳转目标载荷。course_id 为前端课程 id（`yt-xxx` / `cx-xxx`）；
+/// 为 None 表示「跳到待办清单」（小结 / 新增等待办聚合通知没有单一课程）。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavPayload {
+    pub course_id: Option<String>,
+}
+
 /// 发送系统通知（受调用方的 settings.notifications 检查控制），tag 用于后续清理/更新。
-pub fn show(ctx: &Ctx, title: &str, body: &str, tag: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = ctx;
-        imp::show(ctx, title, body, tag)
-    }
-    #[cfg(not(windows))]
-    {
-        imp::show(ctx, title, body, tag)
-    }
+/// nav 为点击通知后要跳转的目标（仅 Windows 原生 Toast 的点击回调会用到）。
+pub fn show(ctx: &Ctx, title: &str, body: &str, tag: &str, nav: Option<NavPayload>) -> Result<(), String> {
+    imp::show(ctx, title, body, tag, nav)
 }
 
 /// 用户忽略某个待办时：清掉该任务专属的截止提醒，以及可能包含该任务的汇总类通知。
@@ -59,9 +60,10 @@ pub fn clear_tag(tag: &str) {
 
 #[cfg(windows)]
 mod imp {
-    use super::GROUP;
+    use super::{NavPayload, GROUP};
     use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
+    use tauri::Emitter;
     use windows::core::{HSTRING, IInspectable, Interface};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
@@ -126,7 +128,13 @@ mod imp {
         insp.cast::<IReference<DateTime>>().ok()
     }
 
-    pub fn show(ctx: &crate::Ctx, title: &str, body: &str, tag: &str) -> Result<(), String> {
+    pub fn show(
+        ctx: &crate::Ctx,
+        title: &str,
+        body: &str,
+        tag: &str,
+        nav: Option<NavPayload>,
+    ) -> Result<(), String> {
         let xml = toast_xml(title, body);
         let doc = XmlDocument::new().map_err(|e| format!("toast xml init: {e}"))?;
         doc.LoadXml(&HSTRING::from(xml.as_str()))
@@ -143,12 +151,19 @@ mod imp {
             let _ = toast.SetExpirationTime(&exp);
         }
 
-        // 点击 Toast（正文或默认激活）→ 后台线程把主窗口显示/重建并置前
+        // 点击 Toast（正文或默认激活）→ 后台线程把主窗口显示/重建并置前，
+        // 并向前端发 toast-navigate 事件跳转到对应课程（或待办清单）。
         let app = ctx.app.clone();
         let handler =
             TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
                 let app2 = app.clone();
-                std::thread::spawn(move || crate::tray::show_main_window(&app2));
+                let nav2 = nav.clone();
+                std::thread::spawn(move || {
+                    crate::tray::show_main_window(&app2);
+                    if let Some(n) = nav2 {
+                        let _ = app2.emit("toast-navigate", n);
+                    }
+                });
                 Ok(())
             });
         toast
@@ -179,11 +194,18 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::NavPayload;
     use crate::Ctx;
     use tauri_plugin_notification::NotificationExt;
 
-    pub fn show(ctx: &Ctx, title: &str, body: &str, tag: &str) -> Result<(), String> {
-        let _ = tag;
+    pub fn show(
+        ctx: &Ctx,
+        title: &str,
+        body: &str,
+        _tag: &str,
+        _nav: Option<NavPayload>,
+    ) -> Result<(), String> {
+        // 非 Windows 平台：tauri-plugin-notification 不支持保留点击回调，仅展示通知，忽略跳转载荷。
         ctx.app
             .notification()
             .builder()

@@ -482,6 +482,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
   const closeLogin = useCallback(() => setLoginOpen(false), []);
 
+  // ---- 点击通知跳转：后端原生 Toast 点击后发 toast-navigate，跳到对应课程（或待办清单）----
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unListen: (() => void) | null = null;
+    let cancelled = false;
+    (async () => {
+      try {
+        const ev = await import('@tauri-apps/api/event');
+        if (cancelled) return;
+        unListen = await ev.listen<any>('toast-navigate', (e) => {
+          const p = e?.payload as { courseId?: string | null } | undefined;
+          const courseId = p?.courseId;
+          if (courseId && findCourse(stateRef.current, courseId)) {
+            openCourse(courseId);
+          } else {
+            // 聚合通知（小结/新增待办）或课程已不存在 → 跳到待办清单
+            goTodos();
+          }
+        });
+      } catch {
+        /* 事件通道不可用时静默降级：仅唤起主窗口，不做跳转 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (unListen) unListen();
+    };
+  }, [openCourse, goTodos]);
+
   const value: AppContextValue = {
     ready,
     state,

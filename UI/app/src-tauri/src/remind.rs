@@ -16,20 +16,31 @@ fn notifications_enabled(st: &Value) -> bool {
 }
 
 /// 在 store 锁内发送并记录日志（调用方已在锁内完成忽略/待办校验）。
-fn send_locked(ctx: &Ctx, st: &Value, title: &str, body: &str, tag: &str) {
+fn send_locked(
+    ctx: &Ctx,
+    st: &Value,
+    title: &str,
+    body: &str,
+    tag: &str,
+    nav: Option<toast::NavPayload>,
+) {
     if !notifications_enabled(st) {
         append_notify_log(ctx, title, body, "disabled-by-settings");
         return;
     }
-    match toast::show(ctx, title, body, tag) {
+    match toast::show(ctx, title, body, tag, nav) {
         Ok(()) => append_notify_log(ctx, title, body, "ok"),
         Err(e) => append_notify_log(ctx, title, body, &format!("err:{e}")),
     }
 }
 
 /// 发送截止提醒：store 锁内二次确认待办仍存在且未被忽略，并与 ignore_todo 串行化。
+/// 点击通知会跳转到该待办所属课程。
 pub fn notify_deadline(ctx: &Ctx, key: &str, body: &str) {
     let tag = toast::todo_tag(key);
+    let nav = toast::NavPayload {
+        course_id: model::course_id_from_todo_key(key),
+    };
     store::with_state(&ctx.state_path, |st| {
         if model::ignored_keys(st).contains(key) {
             append_notify_log(ctx, "截止提醒", body, "skipped:ignored");
@@ -39,11 +50,12 @@ pub fn notify_deadline(ctx: &Ctx, key: &str, body: &str) {
             append_notify_log(ctx, "截止提醒", body, "skipped:not-pending");
             return;
         }
-        send_locked(ctx, st, "截止提醒", body, &tag);
+        send_locked(ctx, st, "截止提醒", body, &tag, Some(nav));
     });
 }
 
 /// 发送每日小结：锁内用最新 state 重算待办数，为 0 则不发。
+/// 点击通知跳到待办清单（聚合通知无单一课程）。
 pub fn notify_digest(ctx: &Ctx) {
     store::with_state(&ctx.state_path, |st| {
         if !notifications_enabled(st) {
@@ -56,11 +68,19 @@ pub fn notify_digest(ctx: &Ctx) {
             return;
         }
         let body = format!("还有 {} 项官方待办未完成，记得安排时间处理。", pending);
-        send_locked(ctx, st, "今日待办小结", &body, toast::TAG_DIGEST);
+        send_locked(
+            ctx,
+            st,
+            "今日待办小结",
+            &body,
+            toast::TAG_DIGEST,
+            Some(toast::NavPayload { course_id: None }),
+        );
     });
 }
 
 /// 发送「有新的待办」：发送前在锁内按最新 state 过滤掉已忽略/已不存在的待办。
+/// 点击通知跳到待办清单（聚合通知无单一课程）。
 pub fn notify_new_pending(ctx: &Ctx, fresh: &[model::OfficialTodo]) {
     store::with_state(&ctx.state_path, |st| {
         if !notifications_enabled(st) {
@@ -82,7 +102,14 @@ pub fn notify_new_pending(ctx: &Ctx, fresh: &[model::OfficialTodo]) {
         }
         let head: Vec<&str> = remaining.iter().take(3).map(|t| t.title.as_str()).collect();
         let body = format!("新增 {} 项待办：{}", remaining.len(), head.join("、"));
-        send_locked(ctx, st, "有新的待办", &body, toast::TAG_NEW_PENDING);
+        send_locked(
+            ctx,
+            st,
+            "有新的待办",
+            &body,
+            toast::TAG_NEW_PENDING,
+            Some(toast::NavPayload { course_id: None }),
+        );
     });
 }
 

@@ -411,6 +411,25 @@ pub fn official_key_list(state: &Value) -> Vec<String> {
     official_todos(state).into_iter().map(|t| t.key).collect()
 }
 
+/// 从待办 key 反推前端课程 id（用于「点击通知跳转到对应课程」）。
+/// key 形如 `yt:assignment:{courseId}:{itemId}` / `cx:work:{courseId}:{workId}`；
+/// 前端课程 id 为 `yt-{courseId}` / `cx-{courseId}`（见 sync.rs 建课程处的 id 拼接）。
+/// 第 3 段即平台原生 courseId，经 vstr 归一为整数字符串，与 id 后缀一致。
+pub fn course_id_from_todo_key(key: &str) -> Option<String> {
+    let mut seg = key.split(':');
+    let plat = seg.next()?;
+    let _kind = seg.next()?;
+    let cid = seg.next()?;
+    if cid.is_empty() {
+        return None;
+    }
+    match plat {
+        "yt" => Some(format!("yt-{}", cid)),
+        "cx" => Some(format!("cx-{}", cid)),
+        _ => None,
+    }
+}
+
 // 供其它模块使用的小工具
 pub fn state_courses_count(state: &Value, platform: &str) -> usize {
     state
@@ -418,4 +437,40 @@ pub fn state_courses_count(state: &Value, platform: &str) -> usize {
         .and_then(|p| p.get(platform))
         .map(|p| arr_direct(p.get("courses").unwrap_or(&Value::Null)).len())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::course_id_from_todo_key;
+
+    // 测试用 ID 一律取虚构段 40000000–40999999（脱敏扫描要求）
+    #[test]
+    fn todo_key_maps_to_frontend_course_id() {
+        // 雨课堂：key 第 3 段是原生 courseId，前端课程 id 为 yt-{courseId}
+        assert_eq!(
+            course_id_from_todo_key("yt:assignment:40000001:40000002"),
+            Some("yt-40000001".to_string())
+        );
+        assert_eq!(
+            course_id_from_todo_key("yt:discussion:40000003:40000004"),
+            Some("yt-40000003".to_string())
+        );
+        // 学习通：cx-{courseId}
+        assert_eq!(
+            course_id_from_todo_key("cx:work:40000005:40000006"),
+            Some("cx-40000005".to_string())
+        );
+        assert_eq!(
+            course_id_from_todo_key("cx:discussion:40000005:40000007"),
+            Some("cx-40000005".to_string())
+        );
+    }
+
+    #[test]
+    fn malformed_or_unknown_key_yields_none() {
+        assert_eq!(course_id_from_todo_key(""), None);
+        assert_eq!(course_id_from_todo_key("yt:assignment"), None);
+        assert_eq!(course_id_from_todo_key("yt:assignment::123"), None); // 空 courseId
+        assert_eq!(course_id_from_todo_key("xx:assignment:123:456"), None); // 未知平台
+    }
 }
