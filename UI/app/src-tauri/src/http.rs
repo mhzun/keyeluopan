@@ -38,7 +38,7 @@ pub fn build_client() -> reqwest::Client {
 
 /// 取某平台（或某个命名空间）的 cookie jar
 pub fn jar_of(ctx: &Ctx, platform: Platform) -> Arc<std::sync::Mutex<CookieJar>> {
-    let mut map = ctx.jars.lock().expect("jars");
+    let mut map = ctx.jars.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(platform.as_key().to_string())
         .or_insert_with(|| {
             let path = ctx
@@ -85,7 +85,7 @@ pub async fn request(
     for _hop in 0..8 {
         let mut headers = make_headers(extra_headers);
         {
-            let guard = jar.lock().expect("jar");
+            let guard = jar.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cookie) = guard.header_for(&current_url) {
                 if let Ok(v) = HeaderValue::from_str(&cookie) {
                     headers.append(reqwest::header::COOKIE, v);
@@ -101,7 +101,7 @@ pub async fn request(
         let status = resp.status();
         let resp_url = resp.url().to_string();
         {
-            let mut guard = jar.lock().expect("jar");
+            let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
             let changes = guard.store_from_response(&resp_url, resp.headers());
             drop(guard);
             // 仅记录雨课堂会话 Cookie 的脱敏变化（名字/域/路径/过期，不含 value）

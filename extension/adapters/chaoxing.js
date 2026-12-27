@@ -4,6 +4,9 @@
 import { openHiddenWindow, closeHiddenWindow } from '../lib/hidden.js';
 
 export function cxReadBaseInfo() {
+  const href = location.href;
+  const isLoginUrl = /passport2?\.chaoxing\.com|\/login/i.test(href);
+  if (isLoginUrl) return { url: href, loginRequired: true, name: '', schoolName: '', interactionUrl: null };
   const nameEl = document.querySelector('p.user-name, .user-name');
   const schoolEl = document.querySelector('#siteName');
   let interactionUrl = null;
@@ -20,8 +23,21 @@ export function cxReadBaseInfo() {
       }
     }
   }
+  // 个人空间也可能在原页面弹出登录框，不能只看 URL
+  const loginEls = Array.from(document.querySelectorAll('form[action*="login"], #loginForm, input[name="uname"], input[name="phone"], #username, #pwd, .login-form, .login_box, .loginBox'));
+  const hasVisibleLoginForm = loginEls.some((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+  const bodyText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+  const loginRequired = isLoginUrl
+    || hasVisibleLoginForm
+    || (!interactionUrl && /请先登录|用户登录|登录已过期|请重新登录|扫码登录/.test(bodyText.slice(0, 5000)));
   return {
-    url: location.href,
+    url: href,
+    loginRequired,
     name: nameEl ? (nameEl.textContent || '').trim() : '',
     schoolName: schoolEl ? (schoolEl.textContent || '').trim().replace(/[（(]学生[）)]\s*$/, '').trim() : '',
     interactionUrl,
@@ -29,51 +45,83 @@ export function cxReadBaseInfo() {
 }
 
 export function cxReadCourseList() {
+  const href = location.href;
   const container = document.querySelector('#stuNormalCourseListDiv') || document.querySelector('.course-list') || document.querySelector('#courseList');
-  const ready = !!container;
+  const bodyText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+  const loginEls = Array.from(document.querySelectorAll('form[action*="login"], #loginForm, input[name="uname"], input[name="phone"], #username, #pwd, .login-form, .login_box, .loginBox'));
+  const hasVisibleLoginForm = loginEls.some((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+  // 学习通登录失效时可能不跳转 URL，而在原页面弹出登录框：必须识别出来，不能当成空课程列表
+  const loginRequired = /passport2?\.chaoxing\.com|\/login/i.test(href)
+    || hasVisibleLoginForm
+    || (!container && /请先登录|用户登录|登录已过期|请重新登录|扫码登录/.test(bodyText.slice(0, 5000)));
+  const ready = !loginRequired && !!container;
   const courses = [];
-  for (const card of Array.from(document.querySelectorAll('.course.learnCourse, #stuNormalCourseListDiv .course'))) {
-    const a = card.querySelector('a[href*="stucoursemiddle"]');
-    if (!a) continue;
-    const val = (sel) => {
-      const el = card.querySelector(sel);
-      return el ? String(el.value || '').trim() : '';
-    };
-    const nameEl = card.querySelector('.course-name');
-    const name = (nameEl ? nameEl.getAttribute('title') || nameEl.textContent || '' : a.textContent || '').trim();
-    const teacherEl =
-      card.querySelector('.course-info p.color3') ||
-      Array.from(card.querySelectorAll('.course-info p')).reverse().find((p) => (p.getAttribute('title') || p.textContent || '').trim());
-    const teacher = teacherEl ? (teacherEl.getAttribute('title') || teacherEl.textContent || '').trim() : '';
-    const progText = ((card.querySelector('.btm-cover .l-txt') || {}).textContent || '').trim();
-    const pm = progText.match(/(\d+)\s*\/\s*(\d+)/);
-    courses.push({
-      href: a.href,
-      courseId: val('input.courseId') || String(card.id || '').replace(/^c_/, ''),
-      clazzid: val('input.clazzId'),
-      cpi: val('input.curPersonId') || val('input.cpi'),
-      name,
-      teacher,
-      taskPoints: pm ? `${pm[1]}/${pm[2]}` : progText,
-      taskDone: pm ? Number(pm[1]) : null,
-      taskTotal: pm ? Number(pm[2]) : null,
-      progressText: ((card.querySelector('.btm-cover .bar-tip') || {}).textContent || '').trim(),
-    });
+  if (ready) {
+    for (const card of Array.from(document.querySelectorAll('.course.learnCourse, #stuNormalCourseListDiv .course'))) {
+      const a = card.querySelector('a[href*="stucoursemiddle"]');
+      if (!a) continue;
+      const val = (sel) => {
+        const el = card.querySelector(sel);
+        return el ? String(el.value || '').trim() : '';
+      };
+      const nameEl = card.querySelector('.course-name');
+      const name = (nameEl ? nameEl.getAttribute('title') || nameEl.textContent || '' : a.textContent || '').trim();
+      const teacherEl =
+        card.querySelector('.course-info p.color3') ||
+        Array.from(card.querySelectorAll('.course-info p')).reverse().find((p) => (p.getAttribute('title') || p.textContent || '').trim());
+      const teacher = teacherEl ? (teacherEl.getAttribute('title') || teacherEl.textContent || '').trim() : '';
+      const progText = ((card.querySelector('.btm-cover .l-txt') || {}).textContent || '').trim();
+      const pm = progText.match(/(\d+)\s*\/\s*(\d+)/);
+      courses.push({
+        href: a.href,
+        courseId: val('input.courseId') || String(card.id || '').replace(/^c_/, ''),
+        clazzid: val('input.clazzId'),
+        cpi: val('input.curPersonId') || val('input.cpi'),
+        name,
+        teacher,
+        taskPoints: pm ? `${pm[1]}/${pm[2]}` : progText,
+        taskDone: pm ? Number(pm[1]) : null,
+        taskTotal: pm ? Number(pm[2]) : null,
+        progressText: ((card.querySelector('.btm-cover .bar-tip') || {}).textContent || '').trim(),
+      });
+    }
   }
-  return { ready, url: location.href, courses };
+  return { ready, loginRequired, url: href, courses };
 }
 
 export function cxReadCourseMeta() {
+  const href = location.href;
+  const isLoginUrl = /passport2?\.chaoxing\.com|\/login/i.test(href);
+  if (isLoginUrl) {
+    return { ready: false, loginRequired: true, url: href, title: '', tabs: [] };
+  }
   const val = (id) => {
     const el = document.querySelector('#' + id);
     return el ? String(el.value || '').trim() : '';
   };
+  const loginEls = Array.from(document.querySelectorAll('form[action*="login"], #loginForm, input[name="uname"], input[name="phone"], #username, #pwd, .login-form, .login_box, .loginBox'));
+  const hasVisibleLoginForm = loginEls.some((el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
   const tabs = Array.from(document.querySelectorAll('a[title]'))
     .map((a) => String(a.getAttribute('title') || '').trim())
     .filter((t) => ['任务', '章节', '讨论', '作业', '考试'].includes(t));
+  const bodyText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+  const loginRequired = isLoginUrl
+    || hasVisibleLoginForm
+    || (!tabs.length && /请先登录|用户登录|登录已过期|请重新登录|扫码登录/.test(bodyText.slice(0, 5000)));
   return {
-    ready: tabs.length > 0,
-    url: location.href,
+    ready: !loginRequired && tabs.length > 0,
+    loginRequired,
+    url: href,
     title: document.title || '',
     courseId: val('courseid') || val('courseId'),
     clazzid: val('clazzid') || val('classId'),
@@ -100,13 +148,40 @@ export async function cxExtractFrame(ctx) {
   const href = location.href;
   const host = location.hostname;
   const path = location.pathname;
+  const loginRequiredResult = () => ({
+    kind: want || null,
+    ready: false,
+    loginRequired: true,
+    message: '学习通登录已失效',
+    url: href,
+  });
+  const hasVisibleLoginForm = () => {
+    const loginEls = Array.from(document.querySelectorAll('form[action*="login"], #loginForm, input[name="uname"], input[name="phone"], #username, #pwd, .login-form, .login_box, .loginBox'));
+    return loginEls.some((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+  };
+  const isLoginUrl = /passport2?\.chaoxing\.com|\/login/i.test(href);
+  const loginText = () => {
+    const t = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+    return /请先登录|用户登录|登录已过期|请重新登录|扫码登录/.test(t.slice(0, 5000));
+  };
+  const isLoginPage = () => isLoginUrl || hasVisibleLoginForm() || loginText();
   const matches =
     (want === 'chapters' && /(^|\.)mooc2-ans\.chaoxing\.com$/.test(host) && path.includes('/mycourse/studentcourse')) ||
     (want === 'discussion' && /(^|\.)groupweb\.chaoxing\.com$/.test(host)) ||
     (want === 'works' && /(^|\.)mooc1\.chaoxing\.com$/.test(host) && path.includes('/mooc2/work/list')) ||
     (want === 'exam' && /(^|\.)mooc1\.chaoxing\.com$/.test(host) && path.includes('/exam-list')) ||
     (want === 'tasks' && /(^|\.)mobilelearn\.chaoxing\.com$/.test(host) && path.includes('stuActiveList'));
-  if (!matches) return { kind: null, url: href };
+  if (!matches) {
+    // 目标 iframe 可能被重定向到登录页；此时 host/path 不再匹配，但仍要识别登录失效
+    if (isLoginUrl || hasVisibleLoginForm()) return loginRequiredResult();
+    return { kind: null, url: href };
+  }
+  if (isLoginUrl || hasVisibleLoginForm()) return loginRequiredResult();
 
   if (document.readyState === 'loading') {
     await Promise.race([
@@ -114,14 +189,20 @@ export async function cxExtractFrame(ctx) {
       sleep(3000),
     ]);
   }
-  if (document.readyState === 'loading') return { kind: want, ready: false };
-  if (!document.body) return { kind: want, ready: false };
+  if (document.readyState === 'loading') return { kind: want, ready: false, reason: '页面仍在加载' };
+  if (!document.body) return { kind: want, ready: false, reason: '页面内容尚未就绪' };
+  if (isLoginUrl || hasVisibleLoginForm()) return loginRequiredResult();
 
   // ------------------------------------------------------------------ 章节
   if (want === 'chapters') {
     // 等待目录渲染完成（最多约 3 秒）
     for (let i = 0; i < 12 && !document.querySelector('.chapter_unit'); i++) {
+      if (isLoginPage()) return loginRequiredResult();
       await sleep(250);
+    }
+    if (isLoginPage()) return loginRequiredResult();
+    if (!document.querySelector('.chapter_unit')) {
+      return { kind: 'chapters', ready: false, reason: '章节内容尚未加载' };
     }
     const units = [];
     for (const unit of Array.from(document.querySelectorAll('.chapter_unit'))) {
@@ -171,22 +252,28 @@ export async function cxExtractFrame(ctx) {
     const bbsid = q.get('bbsid') || (ctx && ctx.bbsid) || '';
     const courseId = q.get('courseid') || (ctx && ctx.courseId) || '';
     const clazzid = q.get('clazzid') || (ctx && ctx.clazzid) || '';
-    if (!bbsid || !courseId || !clazzid) throw new Error('讨论区缺少 bbsid / courseId / clazzid 参数');
+    if (!bbsid || !courseId || !clazzid) {
+      return { kind: 'discussion', ready: false, reason: '讨论区缺少 bbsid / courseId / clazzid 参数' };
+    }
     const formHeaders = {
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       'X-Requested-With': 'XMLHttpRequest',
     };
     const body = `tags=classId${clazzid}&courseId=${courseId}`;
+    const loginResponse = (res) => /passport2?\.chaoxing\.com|\/login/i.test(String((res && res.url) || ''));
 
     const rawTopics = [];
     for (let page = 1; page <= 10; page++) {
       const url = `https://groupweb.chaoxing.com/course/topic/${bbsid}/getTopicList?folder_uuid=&page=${page}&pageSize=50&kw=&courseId=${courseId}&isSetTop=&selectedStartTime=&selectedEndTime=&selectedType=0&learnSilverStartTime=&learnSilverEndTime=&lastAuxValue=`;
       const res = await fetch(url, { method: 'POST', credentials: 'include', headers: formHeaders, body });
+      if (loginResponse(res)) return loginRequiredResult();
+      if (!res.ok) throw new Error(`讨论列表请求失败（HTTP ${res.status}）`);
       const text = await res.text();
       let j;
       try {
         j = JSON.parse(text);
       } catch (e) {
+        if (/passport|登录已过期|请重新登录|扫码登录/i.test(text.slice(0, 4000))) return loginRequiredResult();
         throw new Error(`讨论列表返回非 JSON（HTTP ${res.status}）`);
       }
       if (j && j.status === false) throw new Error(j.msg || '没有权限读取讨论列表');
@@ -194,16 +281,26 @@ export async function cxExtractFrame(ctx) {
       rawTopics.push(...ds);
       if (ds.length < 50) break;
     }
-    // 置顶话题（与普通列表去重）
+    // 置顶话题（与普通列表去重）；接口失败不阻塞，但要检查状态并记录，不能把错误响应当话题数据
+    const pinnedWarnings = [];
     try {
       const res = await fetch(
         `https://groupweb.chaoxing.com/course/topic/${bbsid}/getTopTopicList?folder_uuid=&courseId=${courseId}&isSetTop=&learnSilverStartTime=&learnSilverEndTime=`,
         { method: 'POST', credentials: 'include', headers: formHeaders, body }
       );
-      const j = await res.json();
+      if (loginResponse(res)) return loginRequiredResult();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      let j;
+      try {
+        j = JSON.parse(text);
+      } catch (e) {
+        throw new Error('返回非 JSON');
+      }
+      if (j && j.status === false) throw new Error(j.msg || '接口返回失败');
       if (j && Array.isArray(j.datas) && j.datas.length) rawTopics.unshift(...j.datas);
     } catch (e) {
-      /* 置顶接口失败不阻塞 */
+      pinnedWarnings.push(`置顶讨论读取失败：${e && e.message ? e.message : String(e)}`);
     }
     const seen = new Set();
     const topics = [];
@@ -217,11 +314,14 @@ export async function cxExtractFrame(ctx) {
 
     // 我回复的
     const mrRes = await fetch(`https://groupweb.chaoxing.com/course/topic/${bbsid}/getMyReplyList?lastValue=null`, { credentials: 'include' });
+    if (loginResponse(mrRes)) return loginRequiredResult();
+    if (!mrRes.ok) throw new Error(`读取我的回复失败（HTTP ${mrRes.status}）`);
     const mrText = await mrRes.text();
     let mrJ;
     try {
       mrJ = JSON.parse(mrText);
     } catch (e) {
+      if (/passport|登录已过期|请重新登录|扫码登录/i.test(mrText.slice(0, 4000))) return loginRequiredResult();
       throw new Error('我的回复返回非 JSON');
     }
     if (mrJ && mrJ.status === false) throw new Error(mrJ.msg || '读取我的回复失败');
@@ -267,11 +367,47 @@ export async function cxExtractFrame(ctx) {
         .filter(Boolean);
     };
 
-    const teacherName = String((ctx && ctx.teacher) || '').trim();
+    const selfName = String((ctx && ctx.accountName) || '').trim();
     const fid = String((ctx && ctx.fid) || '').trim();
+    const teacherNames = String((ctx && ctx.teacher) || '')
+      .split(/[,，、;；/]+/)
+      .map((s) => s.trim())
+      .filter((name) => name && (!selfName || name !== selfName));
+    const teacherSet = new Set(teacherNames);
+    const isSelfTopic = (t) => {
+      if (!t) return true;
+      const author = String(t.createrName || '').trim();
+      if (selfName && author && author === selfName) return true;
+      if (fid && t.createrFid != null && String(t.createrFid).trim() === fid) return true;
+      return false;
+    };
+    // 课程卡片没有教师信息（或仅解析到学生自己）时，用话题作者众数兜底教师名
+    const topAuthors = new Map();
+    for (const t of topics) {
+      if (!t || isSelfTopic(t)) continue;
+      const author = String(t.createrName || '').trim();
+      if (!author) continue;
+      topAuthors.set(author, (topAuthors.get(author) || 0) + 1);
+    }
+    let fallbackTeacher = '';
+    let fallbackCount = 0;
+    for (const [name, count] of topAuthors) {
+      if (count > fallbackCount) {
+        fallbackTeacher = name;
+        fallbackCount = count;
+      }
+    }
+    const teacher = teacherNames.length ? teacherNames.join('、') : fallbackTeacher;
+    // 有教师名（卡片或众数）时按名单判断；名单仍为空才退回 fid 判断
+    const effectiveTeachers = teacherSet.size ? teacherSet : (fallbackTeacher ? new Set([fallbackTeacher]) : new Set());
     const isTeacherTopic = (t) => {
-      if (teacherName) return String(t.createrName || '').trim() === teacherName;
-      if (fid && t.createrFid != null) return String(t.createrFid) !== fid;
+      if (isSelfTopic(t)) return false;
+      const author = String(t.createrName || '').trim();
+      if (effectiveTeachers.size) return !!author && effectiveTeachers.has(author);
+      if (fid && t.createrFid != null) {
+        const cf = String(t.createrFid).trim();
+        if (cf) return cf !== fid;
+      }
       return false;
     };
 
@@ -308,20 +444,42 @@ export async function cxExtractFrame(ctx) {
       };
     });
     discussions.sort((a, b) => (b.createTimeMs || 0) - (a.createTimeMs || 0));
-    return { kind: 'discussion', ready: true, data: { discussions } };
+    return { kind: 'discussion', ready: true, data: { discussions, teacher, warnings: pinnedWarnings } };
   }
 
   // ------------------------------------------------------------------ 作业
   if (want === 'works') {
+    for (let i = 0; i < 12 && !document.querySelector('ul.bottomList, .bottomList'); i++) {
+      if (isLoginPage()) return loginRequiredResult();
+      await sleep(250);
+    }
+    if (isLoginPage()) return loginRequiredResult();
+    if (!document.querySelector('ul.bottomList, .bottomList')) {
+      return { kind: 'works', ready: false, reason: '作业列表尚未加载' };
+    }
     const nowRef = Date.now();
-    const toMs = (mdhm) => {
+    const toMs = (mdhm, mustBeAfterMs) => {
       const m = String(mdhm || '').match(/(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})/);
       if (!m) return null;
-      const now = new Date(nowRef);
-      const mk = (y) => Date.UTC(y, Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), 0, 0) - 8 * 3600000;
-      let ms = mk(now.getUTCFullYear());
-      if (ms > nowRef + 60 * 86400000) ms = mk(now.getUTCFullYear() - 1);
-      else if (ms < nowRef - 180 * 86400000) ms = mk(now.getUTCFullYear() + 1);
+      const month = Number(m[1]);
+      const day = Number(m[2]);
+      const hour = Number(m[3]);
+      const minute = Number(m[4]);
+      if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
+      // 页面时间不带年份：按 Asia/Shanghai 的当年解析，不做“未来超过 60 天就推去年”的猜测
+      const year = new Date(nowRef + 8 * 3600000).getUTCFullYear();
+      const mk = (y) => Date.UTC(y, month - 1, day, hour, minute, 0, 0) - 8 * 3600000;
+      let ms = mk(year);
+      // 跨年作答窗口：结束时间早于开始时间时顺延到次年
+      if (mustBeAfterMs != null && ms < mustBeAfterMs) {
+        const next = mk(year + 1);
+        if (next >= mustBeAfterMs) return next;
+      }
+      // 仅当前年份日期已明显处于过去、且顺延到次年属于近期未来时，才按跨年处理
+      if (ms < nowRef - 180 * 86400000) {
+        const next = mk(year + 1);
+        if (next > nowRef && next - nowRef <= 120 * 86400000) ms = next;
+      }
       return ms;
     };
     const classifyStatus = (statusText, answerId) => {
@@ -333,7 +491,7 @@ export async function cxExtractFrame(ctx) {
       return { submitted, statusKey: submitted ? 'pending_review' : 'unsubmitted', statusLabel: s || (submitted ? '已提交' : '未提交') };
     };
 
-    const items = Array.from(document.querySelectorAll('.bottomList ul li')).filter((li) => li.getAttribute('data'));
+    const items = Array.from(document.querySelectorAll('ul.bottomList > li, .bottomList > li, .bottomList ul > li')).filter((li) => li.getAttribute('data'));
     const works = [];
     for (const li of items) {
       const rawData = li.getAttribute('data') || '';
@@ -377,6 +535,8 @@ export async function cxExtractFrame(ctx) {
       if (abs) {
         try {
           const res = await fetch(abs, { credentials: 'include' });
+          if (/passport2?\.chaoxing\.com|\/login/i.test(String(res.url || ''))) return loginRequiredResult();
+          if (!res.ok) throw new Error(`作业详情请求失败（HTTP ${res.status}）`);
           const html = await res.text();
           const doc = new DOMParser().parseFromString(html, 'text/html');
           const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -397,7 +557,7 @@ export async function cxExtractFrame(ctx) {
           if (fullMatch) work.fullScore = Number(fullMatch[1]);
           if (winMatch) {
             work.answerStartMs = toMs(`${winMatch[1]} ${winMatch[2]}`);
-            work.answerEndMs = toMs(`${winMatch[3]} ${winMatch[4]}`);
+            work.answerEndMs = toMs(`${winMatch[3]} ${winMatch[4]}`, work.answerStartMs);
             work.deadlineMs = work.answerEndMs;
             work.answerWindow = `${winMatch[1]} ${winMatch[2]} 至 ${winMatch[3]} ${winMatch[4]}`;
           }
@@ -428,27 +588,67 @@ export async function cxExtractFrame(ctx) {
 
   // ------------------------------------------------------------------ 考试
   if (want === 'exam') {
-    const text = (document.body.innerText || '').trim();
-    const flat = text.replace(/\s+/g, ' ').trim();
-    const empty = /暂无考试/.test(flat);
-    let items = [];
-    if (!empty) {
-      items = Array.from(document.querySelectorAll('li'))
-        .map((li) => {
-          const a = li.querySelector('a[href]');
-          const titleEl = li.querySelector('.title, .exam-title, h3, h4, p');
-          const title = (titleEl ? titleEl.textContent : li.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-          if (!title) return null;
-          return {
-            title,
-            url: a ? a.href : '',
-            rawText: (li.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200),
-          };
-        })
-        .filter(Boolean)
-        .slice(0, 30);
+    const findExamItems = () => {
+      const direct = Array.from(document.querySelectorAll('.exam-list li, .examList li, .exam_list li'));
+      if (direct.length) return direct;
+      const scoped = [];
+      const boxes = document.querySelectorAll('.exam-list, .examList, .exam_list, .exam-content, .examContent, .exam-container, .examContainer, #examList');
+      for (const box of Array.from(boxes)) {
+        for (const el of Array.from(box.querySelectorAll('li, .exam-item, [class*="exam-item"]'))) {
+          if (!scoped.includes(el)) scoped.push(el);
+        }
+      }
+      if (scoped.length) return scoped;
+      // 兜底：只接受带考试链接或考试标题容器的条目，避免把导航/菜单 li 当成考试
+      return Array.from(document.querySelectorAll('li')).filter((li) => {
+        const a = li.querySelector('a[href]');
+        if (!a) return false;
+        const href = String(a.getAttribute('href') || '');
+        const cls = String(li.className || '');
+        const raw = (li.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!raw) return false;
+        const hasExamTitle = !!li.querySelector('.exam-title, [class*="exam-title"], [class*="examTitle"], .examName, h3, h4');
+        const examHint = /exam|exam-ans|\bks\b|考试/i.test(href + ' ' + cls + ' ' + raw);
+        if (!hasExamTitle && !/exam|exam-ans|\bks\b/i.test(href + ' ' + cls)) return false;
+        return examHint;
+      });
+    };
+    for (let i = 0; i < 12; i++) {
+      if (isLoginPage()) return loginRequiredResult();
+      const curText = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/暂无考试/.test(curText) || findExamItems().length) break;
+      await sleep(250);
     }
-    return { kind: 'exam', ready: true, data: { isEmpty: empty || items.length === 0, text: flat.slice(0, 400), items } };
+    if (isLoginPage()) return loginRequiredResult();
+    const text = (document.body.innerText || document.body.textContent || '').trim();
+    const flat = text.replace(/\s+/g, ' ').trim();
+    if (/暂无考试/.test(flat)) {
+      return { kind: 'exam', ready: true, data: { isEmpty: true, text: flat.slice(0, 400), items: [] } };
+    }
+    const items = [];
+    for (const li of findExamItems()) {
+      const a = li.querySelector('a[href*="exam"], a[href*="exam-ans"], a[href*="ks"], a[href]');
+      const titleEl = li.querySelector('.exam-title, [class*="exam-title"], [class*="examTitle"], .examName, .title, h3, h4');
+      const rawTitle = String((titleEl ? titleEl.textContent : a ? a.textContent : li.textContent) || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!rawTitle || /^(查看|进入|去考试|未开始|进行中|已结束)$/.test(rawTitle)) continue;
+      const rawText = String(li.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const timeMatch =
+        rawText.match(/(?:考试|截止|开始|结束)?\s*(?:时间)?\s*[:：]?\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?(?:\s*(?:-|~|至|到)\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)?)/) ||
+        rawText.match(/(\d{1,2}[-/月]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?(?:\s*(?:-|~|至|到)\s*\d{1,2}[-/月]\d{1,2}日?(?:\s*\d{1,2}:\d{2})?)?)/);
+      items.push({
+        title: rawTitle.slice(0, 120),
+        url: a ? a.href : '',
+        timeText: timeMatch ? timeMatch[1].trim() : '',
+        rawText,
+      });
+      if (items.length >= 30) break;
+    }
+    if (!items.length) {
+      return { kind: 'exam', ready: false, reason: '未能解析考试列表（页面结构可能已变化）' };
+    }
+    return { kind: 'exam', ready: true, data: { isEmpty: false, text: flat.slice(0, 400), items } };
   }
 
   // ------------------------------------------------------------------ 任务（课堂活动）
@@ -458,24 +658,57 @@ export async function cxExtractFrame(ctx) {
     const courseId = q.get('courseid') || (ctx && ctx.courseId) || '';
     const classId = q.get('clazzid') || (ctx && ctx.clazzid) || '';
     let activeList = [];
+    let apiOk = false;
+    let apiError = '';
     try {
       const res = await fetch(
         `https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist?fid=${encodeURIComponent(fid)}&courseId=${encodeURIComponent(courseId)}&classId=${encodeURIComponent(classId)}&showNotStartedActive=0&_=${Date.now()}`,
         { credentials: 'include' }
       );
-      const j = await res.json();
-      if (j && j.data && Array.isArray(j.data.activeList)) activeList = j.data.activeList;
+      if (/passport2?\.chaoxing\.com|\/login/i.test(String(res.url || ''))) return loginRequiredResult();
+      if (!res.ok) throw new Error(`课堂任务接口请求失败（HTTP ${res.status}）`);
+      const raw = await res.text();
+      if (/^\s*<!doctype html/i.test(raw.slice(0, 200)) && /passport|登录|login/i.test(raw.slice(0, 4000))) {
+        return loginRequiredResult();
+      }
+      let j;
+      try {
+        j = JSON.parse(raw);
+      } catch (e) {
+        throw new Error(`课堂任务接口返回非 JSON（HTTP ${res.status}）`);
+      }
+      if (j && j.status === false) throw new Error(j.msg || '课堂任务接口返回失败');
+      if (!j || !j.data || !Array.isArray(j.data.activeList)) throw new Error('课堂任务接口返回格式异常');
+      activeList = j.data.activeList;
+      apiOk = true;
     } catch (e) {
-      /* 接口失败时退回 DOM 判断 */
+      apiError = e && e.message ? e.message : String(e);
     }
-    const text = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
+    const text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim();
+    const domEmpty = /暂无任务/.test(text);
     const items = activeList.slice(0, 50).map((a) => ({
       id: a && a.id != null ? a.id : a && a.activeId != null ? a.activeId : null,
       title: String((a && (a.name || a.title || a.activeName || a.activeTitle)) || '课堂活动').trim(),
       rawType: a && (a.activeType != null ? a.activeType : a.type != null ? a.type : null),
     }));
-    const isEmpty = /暂无任务/.test(text) || activeList.length === 0;
-    return { kind: 'tasks', ready: true, data: { isEmpty, text: text.slice(0, 300), activeCount: activeList.length, items } };
+    let isEmpty = false;
+    let unknown = false;
+    let error = '';
+    if (apiOk) {
+      // 接口成功时 activeList 数组即服务端确认的数据，空数组才可判定为无任务
+      isEmpty = activeList.length === 0;
+    } else if (domEmpty) {
+      // 接口失败但页面明确显示「暂无任务」，按页面有效内容处理
+      isEmpty = true;
+    } else {
+      error = apiError || '课堂任务接口读取失败';
+      unknown = true;
+    }
+    return {
+      kind: 'tasks',
+      ready: true,
+      data: { isEmpty, unknown, error, text: text.slice(0, 300), activeCount: activeList.length, items },
+    };
   }
 
   return { kind: null, url: href };
@@ -530,6 +763,7 @@ async function waitForTab(tabId, check, timeoutMs) {
 async function extractFrame(tabId, ctx, timeoutMs = 25000) {
   const start = Date.now();
   let lastError = null;
+  let notReadyReason = '';
   while (Date.now() - start < timeoutMs) {
     let results = null;
     try {
@@ -541,20 +775,43 @@ async function extractFrame(tabId, ctx, timeoutMs = 25000) {
       });
     } catch (e) {
       lastError = e;
+      if (e && /passport2?\.chaoxing\.com|\/login|登录已失效|请重新登录/i.test(String(e.message || e))) {
+        const err = new Error('学习通登录已失效');
+        err.code = 'LOGIN_REQUIRED';
+        throw err;
+      }
     }
     if (Array.isArray(results)) {
       for (const r of results) {
         const v = r && r.result;
-        if (v && v.kind === ctx.want && v.ready && v.data) return v.data;
+        if (!v) continue;
+        if (v.loginRequired) {
+          const err = new Error(v.message || '学习通登录已失效');
+          err.code = 'LOGIN_REQUIRED';
+          throw err;
+        }
+        if (v.kind === ctx.want) {
+          if (v.ready && v.data) return v.data;
+          if (v.reason) notReadyReason = v.reason;
+        }
       }
     }
     await sleep(400);
   }
-  throw new Error(`读取学习通页面超时（${ctx.want}）` + (lastError ? '：' + (lastError.message || lastError) : ''));
+  const details = [];
+  if (lastError) details.push(lastError.message || String(lastError));
+  if (notReadyReason && !details.includes(notReadyReason)) details.push(notReadyReason);
+  throw new Error(`读取学习通页面超时（${ctx.want}）` + (details.length ? '：' + details.join('；') : ''));
 }
 
 export async function collectChaoxing() {
   let hidden = null;
+  const errText = (e) => (e && e.message ? e.message : String(e));
+  const loginErr = (message) => {
+    const err = new Error(message || '学习通登录已失效');
+    err.code = 'LOGIN_REQUIRED';
+    return err;
+  };
   try {
     hidden = await openHiddenWindow('https://i.chaoxing.com/base');
     const tabId = hidden.tabId;
@@ -586,11 +843,13 @@ export async function collectChaoxing() {
       const v = res && res[0] && res[0].result;
       if (v) {
         baseInfo = v;
+        if (v.loginRequired) throw loginErr('学习通页面显示未登录');
         if (v.interactionUrl) break;
       }
       await sleep(400);
     }
     if (!baseInfo || !baseInfo.interactionUrl) {
+      if (baseInfo && baseInfo.loginRequired) throw loginErr();
       return { ok: false, errorType: 'login_required', message: '未找到学习通课程入口，请确认已登录学习通后重试。' };
     }
 
@@ -604,14 +863,19 @@ export async function collectChaoxing() {
     for (let i = 0; i < 25; i++) {
       const res = await execMain(tabId, cxReadCourseList, []);
       const v = res && res[0] && res[0].result;
-      if (v && v.ready) {
-        courseList = v.courses || [];
-        listReady = true;
-        break;
+      if (v) {
+        if (v.loginRequired) throw loginErr('学习通课程列表显示未登录');
+        if (v.ready) {
+          courseList = v.courses || [];
+          listReady = true;
+          break;
+        }
       }
       await sleep(400);
     }
-    if (!listReady) throw new Error('学习通课程列表加载超时');
+    if (!listReady) {
+      throw new Error('学习通课程列表加载超时（页面未就绪或登录状态已失效）');
+    }
 
     const account = {
       uid: null,
@@ -627,44 +891,27 @@ export async function collectChaoxing() {
     const warnings = [];
 
     for (const ci of courseList) {
-      // 打开课程主页
-      await chrome.tabs.update(tabId, { url: ci.href });
-      await waitForTab(tabId, (t, u) => /\/mycourse\/stu/.test(u), 30000);
-
-      let meta = null;
-      for (let i = 0; i < 30; i++) {
-        const res = await execMain(tabId, cxReadCourseMeta, []);
-        const v = res && res[0] && res[0].result;
-        if (v && v.ready) {
-          meta = v;
-          break;
-        }
-        await sleep(400);
-      }
-      if (!meta) throw new Error(`学习通课程页面加载异常：${ci.name}`);
-
-      if (meta.userId) account.uid = Number(meta.userId) || meta.userId;
-      if (meta.fid) account.fid = meta.fid;
-
-      const courseIdStr = String(meta.courseId || ci.courseId || '');
-      const clazzidStr = String(meta.clazzid || ci.clazzid || '');
-      const cpiStr = String(meta.cpi || ci.cpi || '');
+      const card = ci || {};
+      const ciHref = String(card.href || '').trim();
+      const guessId = String(card.courseId || '');
+      const guessClazz = String(card.clazzid || '');
+      const guessCpi = String(card.cpi || '');
       const course = {
-        id: `cx-${courseIdStr}`,
+        id: `cx-${guessId || ciHref}`,
         platform: 'chaoxing',
-        courseId: Number(courseIdStr) || courseIdStr,
-        clazzid: Number(clazzidStr) || clazzidStr,
-        cpi: Number(cpiStr) || cpiStr,
-        bbsid: meta.bbsid || '',
-        name: ci.name || meta.title || '学习通课程',
-        teacher: ci.teacher || '',
+        courseId: Number(guessId) || guessId,
+        clazzid: Number(guessClazz) || guessClazz,
+        cpi: Number(guessCpi) || guessCpi,
+        bbsid: '',
+        name: card.name || '学习通课程',
+        teacher: card.teacher || '',
         className: '',
-        fid: meta.fid || '',
-        url: meta.url || '',
-        taskPoints: ci.taskPoints || '',
-        pointsDone: ci.taskDone != null ? ci.taskDone : null,
-        pointsTotal: ci.taskTotal != null ? ci.taskTotal : null,
-        taskProgress: ci.progressText ? parseFloat(ci.progressText) || null : null,
+        fid: '',
+        url: '',
+        taskPoints: card.taskPoints || '',
+        pointsDone: card.taskDone != null ? card.taskDone : null,
+        pointsTotal: card.taskTotal != null ? card.taskTotal : null,
+        taskProgress: card.progressText ? parseFloat(card.progressText) || null : null,
         chapters: [],
         works: [],
         discussions: [],
@@ -675,71 +922,141 @@ export async function collectChaoxing() {
         taskStatus: 'unknown',
         taskText: '',
       };
-      const baseCtx = {
-        courseId: courseIdStr,
-        clazzid: clazzidStr,
-        cpi: cpiStr,
-        fid: meta.fid || '',
-        bbsid: meta.bbsid || '',
-        teacher: ci.teacher || '',
-        courseUrl: meta.url || '',
-      };
 
-      const runTab = async (title, want) => {
-        const cRes = await execMain(tabId, cxClickTab, [title]);
-        const cv = cRes && cRes[0] && cRes[0].result;
-        if (!cv || !cv.ok) throw new Error((cv && cv.message) || `点击「${title}」失败`);
-        return await extractFrame(tabId, { ...baseCtx, want });
-      };
+      try {
+        let hrefUrl = null;
+        try {
+          hrefUrl = new URL(ciHref);
+        } catch (e) {
+          hrefUrl = null;
+        }
+        if (!ciHref || !hrefUrl || !/^https?:$/i.test(hrefUrl.protocol)) {
+          throw new Error('课程链接为空或无效');
+        }
 
-      // 章节
-      try {
-        const d = await runTab('章节', 'chapters');
-        course.chapters = d.chapters || [];
-        if (d.taskPoints) course.taskPoints = (String(d.taskPoints).match(/\d+\s*\/\s*\d+/) || [d.taskPoints])[0].replace(/\s+/g, '');
-        if (d.pointsDone != null) course.pointsDone = d.pointsDone;
-        if (d.pointsTotal != null) course.pointsTotal = d.pointsTotal;
+        // 打开课程主页
+        await chrome.tabs.update(tabId, { url: ciHref });
+        await waitForTab(tabId, (t, u) => /\/mycourse\/stu/.test(u), 30000);
+
+        let meta = null;
+        for (let i = 0; i < 30; i++) {
+          const res = await execMain(tabId, cxReadCourseMeta, []);
+          const v = res && res[0] && res[0].result;
+          if (v) {
+            if (v.loginRequired) throw loginErr('学习通课程页面显示未登录');
+            if (v.ready) {
+              meta = v;
+              break;
+            }
+          }
+          await sleep(400);
+        }
+        if (!meta) throw new Error(`学习通课程页面加载异常：${course.name}`);
+
+        // 成功读到课程页后再更新账号信息，避免失败课程覆盖此前有效信息
+        if (meta.userId) account.uid = Number(meta.userId) || meta.userId;
+        if (meta.fid) account.fid = meta.fid;
+
+        const courseIdStr = String(meta.courseId || card.courseId || '');
+        const clazzidStr = String(meta.clazzid || card.clazzid || '');
+        const cpiStr = String(meta.cpi || card.cpi || '');
+        course.id = `cx-${courseIdStr}`;
+        course.courseId = Number(courseIdStr) || courseIdStr;
+        course.clazzid = Number(clazzidStr) || clazzidStr;
+        course.cpi = Number(cpiStr) || cpiStr;
+        course.bbsid = meta.bbsid || '';
+        course.name = card.name || meta.title || '学习通课程';
+        course.fid = meta.fid || '';
+        course.url = meta.url || '';
+
+        const baseCtx = {
+          courseId: courseIdStr,
+          clazzid: clazzidStr,
+          cpi: cpiStr,
+          fid: meta.fid || account.fid || '',
+          bbsid: meta.bbsid || '',
+          teacher: course.teacher || '',
+          accountName: account.name || baseInfo.name || '',
+          courseUrl: meta.url || '',
+        };
+
+        const runTab = async (title, want) => {
+          const cRes = await execMain(tabId, cxClickTab, [title]);
+          const cv = cRes && cRes[0] && cRes[0].result;
+          if (!cv || !cv.ok) throw new Error((cv && cv.message) || `点击「${title}」失败`);
+          return await extractFrame(tabId, { ...baseCtx, want });
+        };
+
+        // 章节
+        try {
+          const d = await runTab('章节', 'chapters');
+          course.chapters = d.chapters || [];
+          if (d.taskPoints) course.taskPoints = (String(d.taskPoints).match(/\d+\s*\/\s*\d+/) || [d.taskPoints])[0].replace(/\s+/g, '');
+          if (d.pointsDone != null) course.pointsDone = d.pointsDone;
+          if (d.pointsTotal != null) course.pointsTotal = d.pointsTotal;
+        } catch (e) {
+          if (e && e.code === 'LOGIN_REQUIRED') throw e;
+          course.chaptersError = errText(e);
+          warnings.push(`${course.name} 章节：${course.chaptersError}`);
+        }
+        // 讨论
+        try {
+          const d = await runTab('讨论', 'discussion');
+          course.discussions = d.discussions || [];
+          if (d.teacher) course.teacher = d.teacher;
+          for (const w of Array.isArray(d.warnings) ? d.warnings : []) {
+            warnings.push(`${course.name} ${w}`);
+          }
+        } catch (e) {
+          if (e && e.code === 'LOGIN_REQUIRED') throw e;
+          course.discussionsError = errText(e);
+          warnings.push(`${course.name} 讨论：${course.discussionsError}`);
+        }
+        // 作业
+        try {
+          const d = await runTab('作业', 'works');
+          course.works = d.works || [];
+          if (d.className) course.className = d.className;
+          if (d.progressText) course.workProgressText = d.progressText;
+        } catch (e) {
+          if (e && e.code === 'LOGIN_REQUIRED') throw e;
+          course.worksError = errText(e);
+          warnings.push(`${course.name} 作业：${course.worksError}`);
+        }
+        // 考试
+        try {
+          const d = await runTab('考试', 'exam');
+          course.exams = d.items || [];
+          course.examText = d.text || '';
+          course.examStatus = d.isEmpty && !(d.items || []).length ? 'none' : (d.items || []).length ? 'some' : 'unknown';
+        } catch (e) {
+          if (e && e.code === 'LOGIN_REQUIRED') throw e;
+          course.examError = errText(e);
+          warnings.push(`${course.name} 考试：${course.examError}`);
+        }
+        // 任务
+        try {
+          const d = await runTab('任务', 'tasks');
+          course.tasks = d.items || [];
+          course.taskText = d.text || '';
+          if (d.error) {
+            course.tasksError = d.error;
+            course.taskStatus = 'unknown';
+            warnings.push(`${course.name} 任务：${d.error}`);
+          } else if (d.unknown) {
+            course.taskStatus = 'unknown';
+          } else {
+            course.taskStatus = d.isEmpty ? 'none' : 'some';
+          }
+        } catch (e) {
+          if (e && e.code === 'LOGIN_REQUIRED') throw e;
+          course.tasksError = errText(e);
+          warnings.push(`${course.name} 任务：${course.tasksError}`);
+        }
       } catch (e) {
-        course.chaptersError = e.message || String(e);
-        warnings.push(`${course.name} 章节：${course.chaptersError}`);
-      }
-      // 讨论
-      try {
-        const d = await runTab('讨论', 'discussion');
-        course.discussions = d.discussions || [];
-      } catch (e) {
-        course.discussionsError = e.message || String(e);
-        warnings.push(`${course.name} 讨论：${course.discussionsError}`);
-      }
-      // 作业
-      try {
-        const d = await runTab('作业', 'works');
-        course.works = d.works || [];
-        if (d.className) course.className = d.className;
-        if (d.progressText) course.workProgressText = d.progressText;
-      } catch (e) {
-        course.worksError = e.message || String(e);
-        warnings.push(`${course.name} 作业：${course.worksError}`);
-      }
-      // 考试
-      try {
-        const d = await runTab('考试', 'exam');
-        course.exams = d.items || [];
-        course.examText = d.text || '';
-        course.examStatus = d.isEmpty && !(d.items || []).length ? 'none' : (d.items || []).length ? 'some' : 'unknown';
-      } catch (e) {
-        course.examError = e.message || String(e);
-        warnings.push(`${course.name} 考试：${course.examError}`);
-      }
-      // 任务
-      try {
-        const d = await runTab('任务', 'tasks');
-        course.tasks = d.items || [];
-        course.taskText = d.text || '';
-        course.taskStatus = d.isEmpty ? 'none' : 'some';
-      } catch (e) {
-        course.tasksError = e.message || String(e);
-        warnings.push(`${course.name} 任务：${course.tasksError}`);
+        if (e && e.code === 'LOGIN_REQUIRED') throw e;
+        course.error = errText(e);
+        warnings.push(`${course.name}：${course.error}`);
       }
 
       courses.push(course);

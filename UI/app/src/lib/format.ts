@@ -1,5 +1,5 @@
 // 课业罗盘 · 展示层格式化工具（日期、倒计时、进度与状态文案）
-import { courseSummary } from './model.js';
+import { courseIdOf, courseSummary } from './model.js';
 
 export const PLATFORM_LABEL: Record<string, string> = { yuketang: '雨课堂', chaoxing: '学习通' };
 
@@ -95,6 +95,11 @@ export function courseProgress(c: any) {
   const s: any = courseSummary(c);
   if (s.pointsTotal) return Math.max(0, Math.min(100, Math.round((s.pointsDone / s.pointsTotal) * 100)));
   return Math.max(0, Math.min(100, Math.round(Number(c.taskProgress) || 0)));
+}
+
+/** 课程在「待办数」映射里的键：与待办条目的 courseId 同一口径（优先平台原生 courseId） */
+export function pendingKeyOf(platform: string, course: any) {
+  return `${platform}:${courseIdOf(course)}`;
 }
 
 export function pendingMapOf(stats: any) {

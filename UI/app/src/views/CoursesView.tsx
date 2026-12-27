@@ -5,7 +5,7 @@ import { GlassTabs } from '@/components/liquid-glass';
 import { EmptyState } from '@/ui/Brand';
 import { useApp } from '@/lib/app-context';
 import { allCourses } from '@/lib/derive';
-import { courseProgress, pendingMapOf, PLATFORM_LABEL } from '@/lib/format';
+import { courseProgress, pendingKeyOf, pendingMapOf, PLATFORM_LABEL } from '@/lib/format';
 import { courseSummary } from '@/lib/model.js';
 
 export function CoursesView() {
@@ -18,13 +18,13 @@ export function CoursesView() {
   let items = all.filter(({ p }) => ui.courseFilter === 'all' || ui.courseFilter === p);
   const q = ui.query.trim().toLowerCase();
   if (q) items = items.filter(({ c }) => [c.name, c.teacher, c.className].filter(Boolean).join(' ').toLowerCase().includes(q));
-  const rankOf = (x: (typeof all)[number]) => ((pendingMap.get(`${x.p}:${x.c.courseId}`) || 0) > 0 ? 0 : 1);
+  const rankOf = (x: (typeof all)[number]) => ((pendingMap.get(pendingKeyOf(x.p, x.c)) || 0) > 0 ? 0 : 1);
   items.sort((a, b) => {
     const ra = rankOf(a);
     const rb = rankOf(b);
     if (ra !== rb) return ra - rb;
-    const pa = pendingMap.get(`${a.p}:${a.c.courseId}`) || 0;
-    const pb = pendingMap.get(`${b.p}:${b.c.courseId}`) || 0;
+    const pa = pendingMap.get(pendingKeyOf(a.p, a.c)) || 0;
+    const pb = pendingMap.get(pendingKeyOf(b.p, b.c)) || 0;
     if (pa !== pb) return pb - pa;
     if (ui.courseFilter === 'all') {
       const ga = courseProgress(a.c);
@@ -84,7 +84,7 @@ export function CoursesView() {
           {items.map(({ c, p }, idx) => {
             const s: any = courseSummary(c);
             const pct = courseProgress(c);
-            const pending = pendingMap.get(`${p}:${c.courseId}`) || 0;
+            const pending = pendingMap.get(pendingKeyOf(p, c)) || 0;
             let statsHtml: { n: string; total: number; label: string }[];
             let note: string;
             if (p === 'yuketang') {

@@ -39,6 +39,15 @@ pub fn show(ctx: &Ctx, title: &str, body: &str, tag: &str, nav: Option<NavPayloa
     imp::show(ctx, title, body, tag, nav)
 }
 
+/// 一次性取出并清空通知点击后记录的跳转目标。
+pub fn take_pending_navigation(ctx: &Ctx) -> Option<NavPayload> {
+    let mut guard = ctx
+        .pending_nav
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.take()
+}
+
 /// 用户忽略某个待办时：清掉该任务专属的截止提醒，以及可能包含该任务的汇总类通知。
 pub fn clear_for_todo(key: &str) {
     clear_tag(&todo_tag(key));
@@ -63,23 +72,44 @@ mod imp {
     use super::{NavPayload, GROUP};
     use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use tauri::Emitter;
     use windows::core::{HSTRING, IInspectable, Interface};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
+    /// 通知中心保留 3 天，超过该时间的 Toast 对象已不可能被点击，可从保活队列淘汰。
+    const KEEP_ALIVE_TTL: Duration = Duration::from_secs(3 * 86_400);
+    /// 保活队列上限（放大上限避免长跑期间频繁丢弃仍可点击的 Toast，同时防止无限增长）。
+    const KEEP_ALIVE_LIMIT: usize = 1024;
+
+    struct LiveToast {
+        _toast: ToastNotification,
+        at: Instant,
+    }
+
     /// 保持 ToastNotification 对象存活：点击事件（Activated）要在用户操作时仍能回调到处理器。
-    /// 只保留最近 64 条，避免长期运行时无限增长。
-    static LIVE_TOASTS: OnceLock<Mutex<VecDeque<ToastNotification>>> = OnceLock::new();
+    /// 先清理超过 3 天的过期项，再限制队列长度上限。
+    static LIVE_TOASTS: OnceLock<Mutex<VecDeque<LiveToast>>> = OnceLock::new();
 
     fn keep_alive(toast: ToastNotification) {
         let q = LIVE_TOASTS.get_or_init(|| Mutex::new(VecDeque::new()));
-        if let Ok(mut q) = q.lock() {
-            q.push_back(toast);
-            while q.len() > 64 {
+        let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while let Some(front) = q.front() {
+            if now.duration_since(front.at) >= KEEP_ALIVE_TTL {
                 q.pop_front();
+            } else {
+                break;
             }
+        }
+        q.push_back(LiveToast {
+            _toast: toast,
+            at: now,
+        });
+        while q.len() > KEEP_ALIVE_LIMIT {
+            q.pop_front();
         }
     }
 
@@ -154,14 +184,22 @@ mod imp {
         // 点击 Toast（正文或默认激活）→ 后台线程把主窗口显示/重建并置前，
         // 并向前端发 toast-navigate 事件跳转到对应课程（或待办清单）。
         let app = ctx.app.clone();
+        let pending_nav = ctx.pending_nav.clone();
         let handler =
             TypedEventHandler::<ToastNotification, IInspectable>::new(move |_sender, _args| {
                 let app2 = app.clone();
                 let nav2 = nav.clone();
+                let pending = pending_nav.clone();
                 std::thread::spawn(move || {
-                    crate::tray::show_main_window(&app2);
+                    // 先记录跳转目标再唤起主窗口：窗口被重建时前端可补取，不会丢事件
                     if let Some(n) = nav2 {
+                        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(n.clone());
+                        drop(guard);
+                        crate::tray::show_main_window(&app2);
                         let _ = app2.emit("toast-navigate", n);
+                    } else {
+                        crate::tray::show_main_window(&app2);
                     }
                 });
                 Ok(())

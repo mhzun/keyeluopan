@@ -16,6 +16,7 @@ import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider';
 import { Switch } from '@/components/liquid-glass/controls/Switch';
 import { createConfirm, GlassDialog, GlassDialogClose, GlassDialogContent, GlassDialogDescription, GlassDialogFooter, GlassDialogIcon, GlassDialogTitle } from '@/components/liquid-glass/glass-dialog';
 import { GlassAccordion, GlassAccordionContent, GlassAccordionItem, GlassAccordionTrigger } from '@/components/liquid-glass/glass-accordion';
+import { toast } from '@/components/liquid-glass/glass-toast';
 import { PlatformMark } from '@/ui/Brand';
 import { useApp, isTauriRuntime, type ThemePref } from '@/lib/app-context';
 import { compressImage, putBackground, clearBackground } from '@/lib/background';
@@ -109,7 +110,7 @@ export function SettingsView() {
       updateSettings({ backgroundImage: true });
       window.dispatchEvent(new CustomEvent('compass:background'));
     } catch {
-      /* 编码失败时静默 */
+      toast.error('背景图设置失败', { description: '图片可能已损坏或格式不受支持，请换一张试试' });
     }
   };
 

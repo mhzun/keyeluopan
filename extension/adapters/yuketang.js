@@ -15,17 +15,50 @@ export async function collectYuketangInPage() {
     d.innerHTML = html || '';
     return (d.textContent || '').replace(/\s+/g, ' ').trim();
   };
+  const loginError = (message) => {
+    const err = new Error(message || '雨课堂登录状态已失效，请先在浏览器中打开 https://www.yuketang.cn 并登录。');
+    err.loginRequired = true;
+    err.code = 'LOGIN_REQUIRED';
+    err.errorType = 'login_required';
+    return err;
+  };
+  // 请求仍然串行（都 await 完再发下一个），只做很轻的批量节流，避免页面注入脚本长时间不返回
+  let requestCount = 0;
+  const paceRequests = async () => {
+    requestCount += 1;
+    if (requestCount % 8 === 0) await sleep(20);
+  };
   const fetchJson = async (url, headers) => {
     const opts = { credentials: 'include', headers: headers || {} };
     if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) opts.signal = AbortSignal.timeout(25000);
     const res = await fetch(url, opts);
+    const finalUrl = String(res.url || '');
+    if (res.status === 401 || res.status === 403 || /\bpassport|login/i.test(finalUrl)) {
+      throw loginError(`雨课堂登录状态已失效（HTTP ${res.status}）`);
+    }
+    if (!res.ok) {
+      let snippet = '';
+      try {
+        snippet = (await res.text()).slice(0, 80).replace(/\s+/g, ' ');
+      } catch (e) {
+        /* ignore */
+      }
+      const err = new Error(`接口请求失败（HTTP ${res.status}）${snippet ? '：' + snippet : ''}`);
+      err.status = res.status;
+      throw err;
+    }
     const text = await res.text();
     let j;
     try {
       j = JSON.parse(text);
     } catch (e) {
+      // 登录失效时接口可能 302 到登录页并以 200 返回 HTML，需要识别成登录失效而不是普通解析失败
+      if (/\bpassport|login/i.test(finalUrl) || /登录|passport|login/i.test(text.slice(0, 3000))) {
+        throw loginError('雨课堂登录状态已失效（接口返回登录页）');
+      }
       throw new Error(`接口返回非 JSON（HTTP ${res.status}）：${text.slice(0, 80).replace(/\s+/g, ' ')}`);
     }
+    await paceRequests();
     return j;
   };
 
@@ -117,22 +150,34 @@ export async function collectYuketangInPage() {
       return { ok: false, errorType: 'login_required', message: '读取雨课堂课程列表失败：' + ((cRes && cRes.errmsg) || '登录状态可能已失效') };
     }
 
-    // 学校 / 平台 id 从课程响应的 course.university_id 动态获取
-    let uv = null;
+    // 学校 / 平台 id：逐门课程取 item.course.university_id；账号展示取第一个可用数值，空串不能转成 NaN
+    const uvOfItem = (item) => {
+      const raw = item && item.course ? item.course.university_id : null;
+      if (raw === null || raw === undefined) return '';
+      return String(raw).trim();
+    };
+    let baseUv = '';
+    let accountUniversityId = null;
     for (const c of list) {
-      if (c && c.course && c.course.university_id != null) {
-        uv = String(c.course.university_id);
-        break;
-      }
+      const rawUv = uvOfItem(c);
+      if (!rawUv) continue;
+      if (!baseUv) baseUv = rawUv;
+      const n = Number(rawUv);
+      if (accountUniversityId == null && Number.isFinite(n)) accountUniversityId = n;
+      if (accountUniversityId != null) break;
     }
-    if (!uv) uv = ''; // 课程响应里没有 university_id 时置空（逐课程接口可能失败，看板会提示）
-    const H = { xtbz: 'ykt', 'university-id': uv, 'uv-id': uv };
+    if (accountUniversityId == null) {
+      const meUv = numOrNull(me && me.university_id);
+      if (meUv != null) accountUniversityId = meUv;
+    }
+    if (!baseUv && accountUniversityId != null) baseUv = String(accountUniversityId);
+    const headersForUv = (uv) => ({ xtbz: 'ykt', 'university-id': uv || '', 'uv-id': uv || '' });
 
     let commentUid = null;
 
-    const findCommentUidFromInfo = async (cid, topicId) => {
+    const findCommentUidFromInfo = async (cid, topicId, headers) => {
       try {
-        const j = await fetchJson(`/v/discussion/v2/student/comment/info/?classroom_id=${cid}&topic_id=${topicId}`, H);
+        const j = await fetchJson(`/v/discussion/v2/student/comment/info/?classroom_id=${cid}&topic_id=${topicId}`, headers);
         const d = (j && j.data) || {};
         for (const arr of [d.commented, d.have_not_comment, d.await_comment]) {
           if (!Array.isArray(arr)) continue;
@@ -164,8 +209,11 @@ export async function collectYuketangInPage() {
     // 3) 逐门课程：学习内容 + 完成状态 + 汇总 + 讨论
     for (const item of list) {
       const cid = item.classroom_id;
-      const courseUrl = `https://www.yuketang.cn/v2/web/studentLog/${cid}?university_id=${uv}&platform_id=3&classroom_id=${cid}&content_url=&tab=content`;
-      const discussUrl = `https://www.yuketang.cn/v2/web/studentLog/${cid}?university_id=${uv}&platform_id=3&classroom_id=${cid}&content_url=&tab=discuss`;
+      const ownUv = uvOfItem(item);
+      const courseUv = ownUv || baseUv || '';
+      const H = headersForUv(courseUv);
+      const courseUrl = `https://www.yuketang.cn/v2/web/studentLog/${cid}?university_id=${courseUv}&platform_id=3&classroom_id=${cid}&content_url=&tab=content`;
+      const discussUrl = `https://www.yuketang.cn/v2/web/studentLog/${cid}?university_id=${courseUv}&platform_id=3&classroom_id=${cid}&content_url=&tab=discuss`;
       const course = {
         id: `yt-${cid}`,
         platform: 'yuketang',
@@ -176,6 +224,7 @@ export async function collectYuketangInPage() {
         className: item.name || '',
         courseSign: '',
         sku: null,
+        universityId: courseUv,
         url: courseUrl,
         discussUrl,
         progress: 0,
@@ -204,7 +253,7 @@ export async function collectYuketangInPage() {
         if (cd.settings && cd.settings.discussion === false) course.discussionEnabled = false;
 
         if (sign) {
-          const q = `term=latest&uv_id=${uv}&classroom_id=${cid}`;
+          const q = `term=latest&uv_id=${courseUv}&classroom_id=${cid}`;
           const [chapJ, schedJ] = await Promise.all([
             fetchJson(`/mooc-api/v1/lms/learn/course/chapter?cid=${cid}&sign=${encodeURIComponent(sign)}&${q}`, H),
             fetchJson(`/mooc-api/v1/lms/learn/course/schedule?cid=${cid}&sign=${encodeURIComponent(sign)}&${q}`, H),
@@ -234,7 +283,7 @@ export async function collectYuketangInPage() {
 
         if (sku != null) {
           try {
-            const statJ = await fetchJson(`/c27/online_courseware/course/classroom/${cid}/${sku}/study_stat/?classroom_id=${cid}&term=latest&uv_id=${uv}`, H);
+            const statJ = await fetchJson(`/c27/online_courseware/course/classroom/${cid}/${sku}/study_stat/?classroom_id=${cid}&term=latest&uv_id=${courseUv}`, H);
             const sd = (statJ && statJ.data) || {};
             course.progress = Number(sd.study_progress) || 0;
             course.score = Number(sd.score) || 0;
@@ -245,7 +294,6 @@ export async function collectYuketangInPage() {
             warnings.push(`${course.name}：${course.studyError}`);
           }
         }
-        await sleep(35);
       } catch (e) {
         course.error = e.message || String(e);
         warnings.push(`${course.name}：${course.error}`);
@@ -267,7 +315,7 @@ export async function collectYuketangInPage() {
         }
         for (const t of topics) {
           if (commentUid == null && t.id != null) {
-            commentUid = await findCommentUidFromInfo(cid, t.id);
+            commentUid = await findCommentUidFromInfo(cid, t.id, H);
           }
           const myComments = [];
           let fetchedCount = 0;
@@ -312,7 +360,6 @@ export async function collectYuketangInPage() {
             contentSnippet: (content.app_text || stripHtml(content.text || '')).trim().slice(0, 200),
             url: discussUrl,
           });
-          await sleep(25);
         }
       } catch (e) {
         course.discussionsError = e.message || String(e);
@@ -320,16 +367,17 @@ export async function collectYuketangInPage() {
       }
 
       courses.push(course);
-      await sleep(35);
     }
 
-    // 4) 公告（放在所有讨论之后，确保 commentUid 已确定）
+    // 4) 公告（放在所有讨论之后，确保 commentUid 已确定；按课程各自的 university_id 发请求）
     for (const c of courses) {
       try {
+        const cUv = c.universityId || baseUv || '';
+        const cHeaders = headersForUv(cUv);
         const results = [];
         let offset = 0;
         for (let page = 0; page < 10; page++) {
-          const j = await fetchJson(`/v/discussion/v2/announcements/?cid=${c.classroomId}&limit=100&offset=${offset}`, H);
+          const j = await fetchJson(`/v/discussion/v2/announcements/?cid=${c.classroomId}&limit=100&offset=${offset}`, cHeaders);
           let d = j && j.data;
           if (d && Array.isArray(d.data) && !Array.isArray(d.results)) {
             d = { count: d.data.length, results: d.data };
@@ -369,7 +417,6 @@ export async function collectYuketangInPage() {
         c.announcementsError = e.message || String(e);
         warnings.push(`${c.name} 公告：${c.announcementsError}`);
       }
-      await sleep(30);
     }
 
     return {
@@ -378,7 +425,7 @@ export async function collectYuketangInPage() {
         account: {
           userId: me.user_id,
           commentUserId: commentUid,
-          universityId: Number(uv),
+          universityId: accountUniversityId,
           name: myName,
           schoolNumber: myNumber,
         },
@@ -388,6 +435,13 @@ export async function collectYuketangInPage() {
       },
     };
   } catch (e) {
+    if (e && (e.loginRequired || e.code === 'LOGIN_REQUIRED' || e.errorType === 'login_required')) {
+      return {
+        ok: false,
+        errorType: 'login_required',
+        message: e.message || '雨课堂登录状态已失效，请先在浏览器中打开 https://www.yuketang.cn 并登录。',
+      };
+    }
     return { ok: false, errorType: 'api_error', message: e && e.message ? e.message : String(e) };
   }
 }
@@ -413,7 +467,8 @@ export async function collectYuketang() {
       const t = await safeGetTab(tabId);
       if (!t) throw new Error('雨课堂采集窗口被意外关闭');
       const u = t.url || '';
-      if (/passport|login/i.test(u) || /yuketang\.cn\/web\//.test(u)) {
+      // 正常首页是 /v2/web/index，不会命中 /yuketang\.cn\/web\//；命中旧版 /web/ 落地页或 passport/login 才算登录失效
+      if (/\bpassport|login/i.test(u) || /yuketang\.cn\/web\//.test(u)) {
         return { ok: false, errorType: 'login_required', message: '雨课堂需要登录，请先在浏览器打开雨课堂完成登录。' };
       }
       if (t.status === 'complete' && /yuketang\.cn/i.test(u)) {

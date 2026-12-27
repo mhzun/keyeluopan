@@ -76,8 +76,13 @@ export function UpdateDialog() {
   }, []);
 
   const startUpdate = useCallback(async () => {
-    if (!updateInfo || !updateInfo.downloadUrl) return;
+    if (!updateInfo) return;
     if (busyRef.current) return;
+    if (!updateInfo.downloadUrl) {
+      setPhase('error');
+      setErrMsg('更新包下载地址缺失，请稍后重试');
+      return;
+    }
     busyRef.current = true;
     setErrMsg('');
     setPercent(0);
@@ -85,7 +90,10 @@ export function UpdateDialog() {
     setTotal(0);
     setPhase('downloading');
     try {
-      const dl = await invokeUpdate<any>('download_update', { url: updateInfo.downloadUrl });
+      const dl = await invokeUpdate<any>('download_update', {
+        url: updateInfo.downloadUrl,
+        sha256: updateInfo.sha256 || undefined,
+      });
       if (!dl || !dl.ok || !dl.path) throw new Error('下载失败，请重试');
       setPhase('installing');
       const res = await invokeUpdate<any>('apply_update', { path: dl.path });

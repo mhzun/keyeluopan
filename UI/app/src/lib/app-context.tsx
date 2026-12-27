@@ -51,7 +51,7 @@ type AppContextValue = {
   ui: UIState;
   setUi: (patch: Partial<UIState>) => void;
   setView: (view: ViewId) => void;
-  goTodos: (platform?: PlatformFilter) => void;
+  goTodos: (platform?: PlatformFilter, tab?: TodoTab) => void;
   updateSettings: (patch: Record<string, unknown>) => void;
   runSync: (platform?: 'yuketang' | 'chaoxing') => Promise<void>;
   syncBusy: boolean;
@@ -109,6 +109,11 @@ export function isTauriRuntime() {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+/** 后端落库状态是否可用：只要带 platforms 就整体采用（两平台任一有数据、忽略记录、设置都在里面） */
+function hasBackendState(raw: any) {
+  return !!raw && typeof raw === 'object' && !!raw.platforms && typeof raw.platforms === 'object';
+}
+
 async function tauriInvoke<T = any>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -155,15 +160,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state);
   stateRef.current = state;
   const syncRef = useRef(false);
+  const queuedSyncRef = useRef<{ platform?: 'yuketang' | 'chaoxing' } | null>(null);
+  const syncWaitersRef = useRef<(() => void)[]>([]);
 
-  // ---- 启动：优先读取 Tauri 落库；没有数据时用扩展同源初始快照 ----
+  // ---- 启动：Tauri 模式下后端落库状态是唯一数据源；拿不到才回退本地缓存 / 初始快照 ----
   useEffect(() => {
     let cancelled = false;
     (async () => {
       let loaded: any = null;
       if (isTauriRuntime()) {
         const remote = await tauriInvoke('get_state');
-        if (remote && remote.platforms?.yuketang?.courses?.length) loaded = remote;
+        if (hasBackendState(remote)) loaded = remote;
       }
       if (!loaded) {
         try {
@@ -257,6 +264,42 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [persist],
   );
 
+  /** 拉取后端落库状态并整体采用（同步结束、后台定时同步、托盘同步都走这里） */
+  const adoptRemote = useCallback(async () => {
+    const remote = await tauriInvoke<any>('get_state');
+    if (!hasBackendState(remote)) return false;
+    const theme = (stateRef.current?.settings?.theme as ThemePref) || 'dark';
+    const next = normalizeState(remote, theme);
+    stateRef.current = next;
+    setState(next);
+    persist(next);
+    return true;
+  }, [persist]);
+
+  // ---- 后台 / 托盘触发的同步：后端完成后发 state_changed，这里重新拉取，界面不会停在旧数据 ----
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unListen: (() => void) | null = null;
+    let cancelled = false;
+    (async () => {
+      try {
+        const ev = await import('@tauri-apps/api/event');
+        if (cancelled) return;
+        unListen = await ev.listen<any>('state_changed', () => {
+          // 自己发起的同步结束时由 runSync 统一拉取，这里只处理别的来源
+          if (syncRef.current) return;
+          void adoptRemote();
+        });
+      } catch {
+        /* 事件通道不可用时静默降级：仍可手动同步 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (unListen) unListen();
+    };
+  }, [adoptRemote]);
+
   // ---- 主题 ----
   useEffect(() => {
     const pref: ThemePref = (state?.settings?.theme as ThemePref) || 'dark';
@@ -301,10 +344,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     document.getElementById('view-scroll')?.scrollTo({ top: 0 });
   }, []);
 
-  const goTodos = useCallback((platform: PlatformFilter = 'all') => {
+  const goTodos = useCallback((platform: PlatformFilter = 'all', tab: TodoTab = 'official') => {
     setViewState('todos');
     setDrawerCourseId(null);
-    setUiState((prev) => ({ ...prev, query: '', platform, todoTab: 'official' }));
+    setUiState((prev) => ({ ...prev, query: '', platform, todoTab: tab }));
     if (location.hash !== '#/todos') history.replaceState(null, '', '#/todos');
     document.getElementById('view-scroll')?.scrollTo({ top: 0 });
   }, []);
@@ -318,74 +361,133 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [commit],
   );
 
+  const openCourse = useCallback((id: string) => {
+    if (findCourse(stateRef.current, id)) setDrawerCourseId(id);
+  }, []);
+  const closeCourse = useCallback(() => setDrawerCourseId(null), []);
+  const openLogin = useCallback((platform: 'yuketang' | 'chaoxing' = 'yuketang') => {
+    setLoginPlatform(platform);
+    setLoginOpen(true);
+  }, []);
+  const closeLogin = useCallback(() => setLoginOpen(false), []);
+
+  /** 跑一次同步：以后端落库状态为准，按各平台真实结果提示（不再伪造成功） */
+  const performSync = useCallback(
+    async (platform?: 'yuketang' | 'chaoxing') => {
+      const targets: ('yuketang' | 'chaoxing')[] = platform ? [platform] : ['yuketang', 'chaoxing'];
+      setSyncLive({});
+      if (!isTauriRuntime()) {
+        // 浏览器预览没有后台同步与登录态：如实提示，不再演示一次假的「同步完成」
+        await wait(600);
+        toast.warning('浏览器预览无法同步', { description: '同步需要桌面端后台，登录态与采集都在 App 内完成' });
+        return;
+      }
+
+      // 订阅同步进度：侧边栏实时显示「x/y 门」，用户不必干等全部抓完
+      let unListen: (() => void) | null = null;
+      try {
+        const ev = await import('@tauri-apps/api/event');
+        unListen = await ev.listen<any>('sync-progress', (e) => {
+          const p = e?.payload;
+          if (!p || typeof p.platform !== 'string') return;
+          setSyncLive((prev) => ({
+            ...prev,
+            [p.platform as string]: {
+              done: Number(p.done) || 0,
+              total: Number(p.total) || 0,
+              course: typeof p.course === 'string' ? p.course : '',
+              phase: typeof p.phase === 'string' ? p.phase : 'course',
+            },
+          }));
+        });
+      } catch {
+        /* 事件通道不可用时静默降级为等同步完成 */
+      }
+
+      let res: any = null;
+      try {
+        res = await tauriInvoke<any>('sync_platform', { platforms: targets });
+      } finally {
+        if (unListen) unListen();
+        setSyncLive({});
+      }
+
+      // 无论成败都重新拉取后端 state：各平台 sources / syncStatus 已由后端如实写入
+      await adoptRemote();
+
+      if (!res) {
+        toast.error('同步失败', { description: '无法连接后台同步服务，请稍后重试' });
+        return;
+      }
+      if (res.alreadyRunning) {
+        toast.info('同步正在进行中', { description: '后台已有同步在跑，完成后会自动刷新数据' });
+        return;
+      }
+
+      const results = res.results || {};
+      const okParts: string[] = [];
+      const warnParts: string[] = [];
+      const badParts: string[] = [];
+      let firstLoginRequired: 'yuketang' | 'chaoxing' | null = null;
+      for (const p of targets) {
+        const r = results[p];
+        const label = PLATFORM_LABEL[p];
+        const good = !!r && (r.ok === true || r.status === 'ok' || r.status === 'partial');
+        if (good) {
+          okParts.push(`${label} ${r.courses ?? 0} 门课程`);
+          const ws: string[] = Array.isArray(r.warnings) ? r.warnings.filter(Boolean).map(String) : [];
+          if (r.status === 'partial' || ws.length) {
+            warnParts.push(`${label}：${ws.slice(0, 3).join('；') || '部分内容未取到'}`);
+          }
+        } else {
+          badParts.push(`${label}：${(r && r.message) || '同步失败'}`);
+          if (!firstLoginRequired && (r?.loginRequired || r?.status === 'login_required')) firstLoginRequired = p;
+        }
+      }
+
+      if (!badParts.length && !warnParts.length) {
+        toast.success('同步完成', { description: okParts.join(' · ') });
+      } else if (!badParts.length) {
+        toast.warning('同步完成（有提示）', { description: `${okParts.join(' · ')}；${warnParts.join('；')}` });
+      } else if (okParts.length) {
+        toast.warning('部分平台同步成功', { description: `${okParts.join(' · ')}；${badParts.join('；')}` });
+      } else {
+        toast.error('同步未成功', { description: badParts.join('；') });
+      }
+      // 平台登录态失效时直接弹出扫码，省得用户再找入口
+      if (firstLoginRequired) openLogin(firstLoginRequired);
+    },
+    [adoptRemote, openLogin],
+  );
+
   const runSync = useCallback(
     async (platform?: 'yuketang' | 'chaoxing') => {
-      if (syncRef.current) return;
+      if (syncRef.current) {
+        // 正在同步：记下这次请求（多次触发合并成一次），等当前同步结束后补跑，
+        // 避免「登录成功后自动同步」被静默丢弃
+        queuedSyncRef.current = { platform };
+        await new Promise<void>((resolve) => {
+          syncWaitersRef.current.push(resolve);
+        });
+        return;
+      }
       syncRef.current = true;
       setSyncBusy(true);
-      setSyncLive({});
-      const targets: ('yuketang' | 'chaoxing')[] = platform ? [platform] : ['yuketang', 'chaoxing'];
-      let handled = false;
-      if (isTauriRuntime()) {
-        // 订阅同步进度：侧边栏实时显示「x/y 门」，用户不必干等全部抓完
-        let unListen: (() => void) | null = null;
-        try {
-          const ev = await import('@tauri-apps/api/event');
-          unListen = await ev.listen<any>('sync-progress', (e) => {
-            const p = e?.payload;
-            if (!p || typeof p.platform !== 'string') return;
-            setSyncLive((prev) => ({
-              ...prev,
-              [p.platform as string]: {
-                done: Number(p.done) || 0,
-                total: Number(p.total) || 0,
-                course: typeof p.course === 'string' ? p.course : '',
-                phase: typeof p.phase === 'string' ? p.phase : 'course',
-              },
-            }));
-          });
-        } catch {
-          /* 事件通道不可用时静默降级为等同步完成 */
+      try {
+        await performSync(platform);
+        while (queuedSyncRef.current) {
+          const queued = queuedSyncRef.current;
+          queuedSyncRef.current = null;
+          await performSync(queued.platform);
         }
-        try {
-          const res = await tauriInvoke<any>('sync_platform', { platforms: targets });
-          if (res && res.ok && res.results) {
-            const now = Date.now();
-            // 同步后重新拉取后端 state，否则界面仍显示同步前的旧平台数据
-            const fresh = await tauriInvoke<any>('get_state');
-            const base = fresh && fresh.platforms?.yuketang?.courses?.length ? fresh : stateRef.current;
-            const next = { ...base, syncedAt: now, attemptedAt: now, sources: { ...base.sources } };
-            for (const p of targets) {
-              next.sources[p] = { status: 'ok', at: now, message: '已同步', warnings: [] };
-            }
-            commit(next);
-            const parts = targets.map((p) => `${PLATFORM_LABEL[p]} ${res.results[p]?.courses ?? 0} 门课程`);
-            toast.success('同步完成', { description: parts.join(' · ') });
-            handled = true;
-          }
-        } finally {
-          if (unListen) unListen();
-          setSyncLive({});
-        }
+      } finally {
+        syncRef.current = false;
+        setSyncBusy(false);
+        const waiters = syncWaitersRef.current.splice(0);
+        for (const resolve of waiters) resolve();
       }
-      if (!handled) {
-        // 预览 / 后端占位阶段：演示同步动画与结果
-        await wait(1250);
-        const now = Date.now();
-        const next = { ...stateRef.current, syncedAt: now, attemptedAt: now, sources: { ...stateRef.current.sources } };
-        for (const p of targets) {
-          const count = next.platforms?.[p]?.courses?.length ?? 0;
-          next.sources[p] = { status: 'ok', at: now, message: '已同步', warnings: [] };
-          void count;
-        }
-        commit(next);
-        const parts = targets.map((p) => `${PLATFORM_LABEL[p]} ${next.platforms?.[p]?.courses?.length ?? 0} 门课程`);
-        toast.success('同步完成', { description: `${parts.join(' · ')}，数据已更新到最新` });
-      }
-      syncRef.current = false;
-      setSyncBusy(false);
     },
-    [commit],
+    [performSync],
   );
 
   const setIgnored = useCallback(
@@ -472,17 +574,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     toast.success(`已导出 ${rows.length - 1} 条待办`, { description: 'CSV 文件已开始下载' });
   }, []);
 
-  const openCourse = useCallback((id: string) => {
-    if (findCourse(stateRef.current, id)) setDrawerCourseId(id);
-  }, []);
-  const closeCourse = useCallback(() => setDrawerCourseId(null), []);
-  const openLogin = useCallback((platform: 'yuketang' | 'chaoxing' = 'yuketang') => {
-    setLoginPlatform(platform);
-    setLoginOpen(true);
-  }, []);
-  const closeLogin = useCallback(() => setLoginOpen(false), []);
-
   // ---- 点击通知跳转：后端原生 Toast 点击后发 toast-navigate，跳到对应课程（或待办清单）----
+  const handleNavigate = useCallback(
+    (payload: any) => {
+      const courseId = payload?.courseId;
+      if (courseId && findCourse(stateRef.current, courseId)) {
+        openCourse(courseId);
+      } else {
+        // 聚合通知（小结/新增待办）或课程已不存在 → 跳到待办清单
+        goTodos();
+      }
+    },
+    [openCourse, goTodos],
+  );
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unListen: (() => void) | null = null;
@@ -492,14 +597,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const ev = await import('@tauri-apps/api/event');
         if (cancelled) return;
         unListen = await ev.listen<any>('toast-navigate', (e) => {
-          const p = e?.payload as { courseId?: string | null } | undefined;
-          const courseId = p?.courseId;
-          if (courseId && findCourse(stateRef.current, courseId)) {
-            openCourse(courseId);
-          } else {
-            // 聚合通知（小结/新增待办）或课程已不存在 → 跳到待办清单
-            goTodos();
-          }
+          handleNavigate(e?.payload);
         });
       } catch {
         /* 事件通道不可用时静默降级：仅唤起主窗口，不做跳转 */
@@ -509,7 +607,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       if (unListen) unListen();
     };
-  }, [openCourse, goTodos]);
+  }, [handleNavigate]);
+
+  // ---- 窗口在托盘模式下被重建时 toast-navigate 事件会丢：启动后与窗口重新聚焦时向后端补取一次跳转目标 ----
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    const take = async () => {
+      const nav = await tauriInvoke<any>('take_pending_navigation');
+      if (!cancelled && nav) handleNavigate(nav);
+    };
+    void take();
+    const onFocus = () => {
+      void take();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [handleNavigate]);
 
   const value: AppContextValue = {
     ready,

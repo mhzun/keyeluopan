@@ -138,6 +138,75 @@ enum PendingNotice {
     Digest,
 }
 
+/// 截止提醒去重标记：新格式记录提醒时的 deadlineMs；兼容旧格式 bool / 字符串 / 数字。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NotifiedMark {
+    Deadline(i64),
+    /// 旧版布尔 true：只表示「提醒过」，不区分截止时间
+    LegacyDone,
+}
+
+fn parse_notified_mark(v: &Value) -> Option<NotifiedMark> {
+    match v {
+        Value::Bool(true) => Some(NotifiedMark::LegacyDone),
+        Value::Bool(false) | Value::Null => None,
+        _ => model::num_value(v).map(NotifiedMark::Deadline),
+    }
+}
+
+fn parse_notified_map(st: &Value) -> HashMap<String, Option<NotifiedMark>> {
+    st.get("meta")
+        .and_then(|m| m.get("notifiedDeadlines"))
+        .and_then(|x| x.as_object())
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| (k.clone(), parse_notified_mark(v)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 该待办在当前截止时间下是否已经提醒过（截止时间变化后重新提醒）
+fn already_notified(
+    notified: &HashMap<String, Option<NotifiedMark>>,
+    key: &str,
+    deadline_ms: i64,
+) -> bool {
+    match notified.get(key) {
+        Some(Some(NotifiedMark::Deadline(d))) => *d == deadline_ms,
+        Some(Some(NotifiedMark::LegacyDone)) => true,
+        _ => false,
+    }
+}
+
+/// 计算本轮需要发送的截止提醒：(key, deadlineMs, 正文)。
+fn due_deadline_notices(st: &Value, settings: &Value, now: i64) -> Vec<(String, i64, String)> {
+    let lead_hours = settings
+        .get("deadlineLeadHours")
+        .and_then(model::num_value)
+        .unwrap_or(72)
+        .max(0);
+    let due = model::deadlines_within(st, lead_hours, now);
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let notified = parse_notified_map(st);
+    let mut out = Vec::new();
+    for t in &due {
+        let Some(d) = t.deadline_ms else { continue };
+        if already_notified(&notified, &t.key, d) {
+            continue;
+        }
+        let remain_h = ((d - now) as f64 / 3_600_000.0).max(0.0);
+        let body = format!(
+            "「{}」（{}）将于约 {:.1} 小时后截止",
+            t.title, t.course_name, remain_h
+        );
+        out.push((t.key.clone(), d, body));
+    }
+    out
+}
+
 /// 每日小结是否到点：开关开启、今天未发过、已过设定时间，且当前未忽略官方待办数 > 0。
 pub(crate) fn digest_is_due(st: &Value, settings: &Value, last_digest: &str, now: i64) -> bool {
     let daily_on = settings
@@ -171,32 +240,9 @@ pub fn check_reminders(ctx: &Ctx) {
             return false;
         }
         let settings = st.get("settings").cloned().unwrap_or(Value::Null);
-        let lead_hours = settings
-            .get("deadlineLeadHours")
-            .and_then(|x| x.as_i64())
-            .unwrap_or(72);
 
-        // 截止提醒
-        let due = model::deadlines_within(st, lead_hours, now);
-        let notified: HashMap<String, i64> = st
-            .get("meta")
-            .and_then(|m| m.get("notifiedDeadlines"))
-            .and_then(|x| x.as_object())
-            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect())
-            .unwrap_or_default();
-        let mut new_notified: Vec<(String, String)> = Vec::new();
-        for t in &due {
-            if !notified.contains_key(&t.key) {
-                if let Some(d) = t.deadline_ms {
-                    let remain_h = ((d - now) as f64 / 3_600_000.0).max(0.0);
-                    let body = format!(
-                        "「{}」（{}）将于约 {:.1} 小时后截止",
-                        t.title, t.course_name, remain_h
-                    );
-                    new_notified.push((t.key.clone(), body));
-                }
-            }
-        }
+        // 截止提醒（去重记录按 deadlineMs 比较，截止时间变化会重新提醒）
+        let new_notified = due_deadline_notices(st, &settings, now);
 
         // 每日小结
         let last_digest = st
@@ -223,8 +269,8 @@ pub fn check_reminders(ctx: &Ctx) {
                     *nd = json!({});
                 }
                 if let Some(nd) = nd.as_object_mut() {
-                    for (k, _) in &new_notified {
-                        nd.insert(k.clone(), json!(now));
+                    for (k, deadline_ms, _) in &new_notified {
+                        nd.insert(k.clone(), json!(deadline_ms));
                     }
                 }
             }
@@ -232,7 +278,7 @@ pub fn check_reminders(ctx: &Ctx) {
                 meta.insert("lastDigestDate".to_string(), json!(today));
             }
         }
-        for (key, body) in new_notified {
+        for (key, _, body) in new_notified {
             notices.push(PendingNotice::Deadline { key, body });
         }
         if digest_due {
@@ -276,7 +322,7 @@ pub fn start_scheduler(app: tauri::AppHandle) {
             let minutes = st
                 .get("settings")
                 .and_then(|s| s.get("autoSyncMinutes"))
-                .and_then(|x| x.as_i64())
+                .and_then(model::num_value)
                 .unwrap_or(60);
             let last = st
                 .get("syncedAt")
@@ -365,5 +411,46 @@ mod tests {
             "已忽略待办不应进入截止提醒候选"
         );
         assert!(model::new_pending(&ignored).is_empty(), "已忽略待办不应被当成新增待办");
+    }
+
+    #[test]
+    fn deadline_dedupe_tracks_deadline_change_and_tolerates_old_formats() {
+        let deadline = 1_800_000_000_000_i64;
+        let now = deadline - 3_600_000;
+        let settings = json!({ "deadlineLeadHours": "72.0" });
+        let key = "yt:assignment:40000000:40000137";
+
+        let mut st = state_with_one_assignment(&[]);
+        st["meta"] = json!({ "notifiedDeadlines": {} });
+        assert_eq!(due_deadline_notices(&st, &settings, now).len(), 1, "首次应提醒");
+
+        // 旧版扩展存的是字符串形式的 deadlineMs
+        st["meta"]["notifiedDeadlines"] = json!({ key: deadline.to_string() });
+        assert!(due_deadline_notices(&st, &settings, now).is_empty(), "同截止时间不重复提醒");
+
+        // 新版存数值 deadlineMs
+        st["meta"]["notifiedDeadlines"] = json!({ key: deadline });
+        assert!(due_deadline_notices(&st, &settings, now).is_empty(), "数值格式同样去重");
+
+        // 截止时间变化 → 重新提醒
+        st["meta"]["notifiedDeadlines"] = json!({ key: deadline - 86_400_000_i64 });
+        assert_eq!(
+            due_deadline_notices(&st, &settings, now).len(),
+            1,
+            "截止时间变化后应重新提醒"
+        );
+
+        // 旧版 bool true 视为已提醒
+        st["meta"]["notifiedDeadlines"] = json!({ key: true });
+        assert!(due_deadline_notices(&st, &settings, now).is_empty());
+
+        // 设置值解析容错：数字 / 小数字符串 / 0 / 非法值回退 72
+        let strict = json!({ "deadlineLeadHours": 0 });
+        assert!(due_deadline_notices(&st, &strict, now).is_empty(), "提前 0 小时不提醒");
+        let decimal = json!({ "deadlineLeadHours": 0.5 });
+        assert!(due_deadline_notices(&st, &decimal, now).is_empty(), "提前 0.5 小时、剩 1 小时不提醒");
+        let bad = json!({ "deadlineLeadHours": "abc" });
+        st["meta"]["notifiedDeadlines"] = json!({});
+        assert_eq!(due_deadline_notices(&st, &bad, now).len(), 1, "非法设置回退默认 72");
     }
 }

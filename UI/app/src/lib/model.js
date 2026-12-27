@@ -26,6 +26,29 @@ function partitionIgnored(list, keys) {
   return { kept, dropped };
 }
 
+/** 课程在待办 key / 课程维度统计里使用的 id：优先平台原生 courseId，缺失时回退到前端 id */
+export function courseIdOf(course) {
+  const c = course || {};
+  const cid = c.courseId ?? c.id;
+  return cid == null ? '' : String(cid);
+}
+
+/** 学习通作业在待办 key 里使用的 id：优先适配器给出的 id（有 workId 时为 workId 的字符串，否则为作业链接） */
+export function workIdOf(work) {
+  const w = work || {};
+  const id = w.id ?? w.workId;
+  return id == null ? '' : String(id);
+}
+
+const todoKey = {
+  ytAssignment: (cid, a) => `yt:assignment:${cid}:${a.id}`,
+  ytDiscussion: (cid, t) => `yt:discussion:${cid}:${t.id}`,
+  ytClassroom: (cid, l) => `yt:classroom:${cid}:${l.id}`,
+  ytAnnouncement: (cid, a) => `yt:announcement:${cid}:${a.id}`,
+  cxWork: (cid, w) => `cx:work:${cid}:${workIdOf(w)}`,
+  cxDiscussion: (cid, t) => `cx:discussion:${cid}:${t.id}`,
+};
+
 /** 待办按钮文案：尽量直达「能提交 / 能完成」的位置 */
 export function todoActionLabel(t) {
   if (t.category === 'classroom') return '去签到';
@@ -46,9 +69,10 @@ export function buildTodos(state) {
 
   // ---------- 雨课堂 ----------
   for (const c of yt?.courses || []) {
+    const cid = courseIdOf(c);
     const base = {
       platform: 'yuketang',
-      courseId: c.id,
+      courseId: cid,
       courseName: c.name,
       courseTeacher: c.teacher || '',
       courseUrl: c.url || '',
@@ -58,7 +82,7 @@ export function buildTodos(state) {
       if (a.completed) continue;
       official.push({
         ...base,
-        key: `yt:assignment:${c.courseId}:${a.id}`,
+        key: todoKey.ytAssignment(cid, a),
         category: 'assignment',
         official: true,
         title: a.name,
@@ -77,7 +101,7 @@ export function buildTodos(state) {
       if (t.iCommented) continue;
       official.push({
         ...base,
-        key: `yt:discussion:${c.courseId}:${t.id}`,
+        key: todoKey.ytDiscussion(cid, t),
         category: 'discussion',
         official: true,
         title: t.title,
@@ -98,7 +122,7 @@ export function buildTodos(state) {
         if (l.type !== 8 || l.completed) continue;
         classroom.push({
           ...base,
-          key: `yt:classroom:${c.courseId}:${l.id}`,
+          key: todoKey.ytClassroom(cid, l),
           category: 'classroom',
           official: false,
           title: l.name,
@@ -118,7 +142,7 @@ export function buildTodos(state) {
       if (!hasActionHint(a.text)) continue;
       announcements.push({
         ...base,
-        key: `yt:announcement:${c.courseId}:${a.id}`,
+        key: todoKey.ytAnnouncement(cid, a),
         category: 'announcement',
         official: false,
         title: a.title,
@@ -138,9 +162,10 @@ export function buildTodos(state) {
 
   // ---------- 学习通 ----------
   for (const c of cx?.courses || []) {
+    const cid = courseIdOf(c);
     const base = {
       platform: 'chaoxing',
-      courseId: c.id,
+      courseId: cid,
       courseName: c.name,
       courseTeacher: c.teacher || '',
       courseUrl: c.url || '',
@@ -149,7 +174,7 @@ export function buildTodos(state) {
       if (w.submitted) continue;
       official.push({
         ...base,
-        key: `cx:work:${c.courseId}:${w.workId}`,
+        key: todoKey.cxWork(cid, w),
         category: 'assignment',
         official: true,
         title: w.title,
@@ -168,7 +193,7 @@ export function buildTodos(state) {
         if (!t.isTeacherTopic || t.iReplied) continue;
         official.push({
           ...base,
-          key: `cx:discussion:${c.courseId}:${t.id}`,
+          key: todoKey.cxDiscussion(cid, t),
           category: 'discussion',
           official: true,
           title: t.title,
@@ -225,55 +250,79 @@ export function computeStats(state) {
   const ytCourses = state?.platforms?.yuketang?.courses || [];
   const cxCourses = state?.platforms?.chaoxing?.courses || [];
 
-  const ytAssignments = ytCourses.flatMap((c) => c.assignments || []);
-  const ytDiscussions = ytCourses.flatMap((c) => c.discussions || []);
-  const cxWorks = cxCourses.flatMap((c) => c.works || []);
-  const cxDiscussions = cxCourses.flatMap((c) => (c.discussions || []).filter((t) => t.isTeacherTopic));
+  // 已忽略的待办既不计入分母也不计入完成数（忽略 = 这项不做了），
+  // 按条目 key 逐条过滤，而不是用「忽略条数」去减总数：
+  // 这样数据里已不存在的旧忽略项不会压低分母，被忽略后又完成的条目也不会让完成数超过总数。
+  const ignoredKeys = ignoredKeySet(state);
+  const isIgnored = (key) => ignoredKeys.has(key);
 
+  const ytAssignments = [];
+  const ytDiscussions = [];
+  const cxWorks = [];
+  const cxDiscussions = [];
+  let cxStudentTopics = 0;
   let classroomTotal = 0;
   let classroomDone = 0;
+  let announcementsTotal = 0;
+  let announcementHints = 0;
+  let unreadAnnouncements = 0;
+
   for (const c of ytCourses) {
+    const cid = courseIdOf(c);
+    for (const a of c.assignments || []) {
+      if (isIgnored(todoKey.ytAssignment(cid, a))) continue;
+      ytAssignments.push(a);
+    }
+    for (const t of c.discussions || []) {
+      if (isIgnored(todoKey.ytDiscussion(cid, t))) continue;
+      ytDiscussions.push(t);
+    }
     for (const ch of c.chapters || []) {
       for (const l of ch.leaves || []) {
         if (l.type !== 8) continue;
+        if (isIgnored(todoKey.ytClassroom(cid, l))) continue;
         classroomTotal += 1;
         if (l.completed) classroomDone += 1;
       }
     }
+    for (const a of c.announcements || []) {
+      announcementsTotal += 1;
+      if (a.read === false) unreadAnnouncements += 1;
+      if (!hasActionHint(a.text)) continue;
+      if (isIgnored(todoKey.ytAnnouncement(cid, a))) continue;
+      announcementHints += 1;
+    }
   }
 
-  // 已忽略的待办不计入完成率分母（忽略 = 这项不做了）
-  const ignoredKeys = ignoredKeySet(state);
-  const ignCount = (prefix) => {
-    let n = 0;
-    for (const k of ignoredKeys) if (k.startsWith(prefix)) n += 1;
-    return n;
+  for (const c of cxCourses) {
+    const cid = courseIdOf(c);
+    for (const w of c.works || []) {
+      if (isIgnored(todoKey.cxWork(cid, w))) continue;
+      cxWorks.push(w);
+    }
+    for (const t of c.discussions || []) {
+      if (!t.isTeacherTopic) {
+        cxStudentTopics += 1;
+        continue;
+      }
+      if (isIgnored(todoKey.cxDiscussion(cid, t))) continue;
+      cxDiscussions.push(t);
+    }
+  }
+
+  const bucket = (list, doneOf) => {
+    const total = list.length;
+    const done = sum(list, doneOf);
+    return { total, done, pending: Math.max(0, total - done) };
   };
-  const ignYtAssign = ignCount('yt:assignment:');
-  const ignYtDiscuss = ignCount('yt:discussion:');
-  const ignCxWork = ignCount('cx:work:');
-  const ignCxDiscuss = ignCount('cx:discussion:');
-  const ignClassroom = ignCount('yt:classroom:');
-  const ignAnnouncement = ignCount('yt:announcement:');
-  classroomTotal = Math.max(0, classroomTotal - ignClassroom);
+  const ytAssignmentsB = bucket(ytAssignments, (a) => a.completed);
+  const ytDiscussionsB = bucket(ytDiscussions, (t) => t.iCommented);
+  const cxWorksB = bucket(cxWorks, (w) => w.submitted);
+  const cxDiscussionsB = bucket(cxDiscussions, (t) => t.iReplied);
 
-  const ytAssignmentsTotal = Math.max(0, ytAssignments.length - ignYtAssign);
-  const ytAssignmentsDone = sum(ytAssignments, (a) => a.completed);
-  const ytDiscussionsTotal = Math.max(0, ytDiscussions.length - ignYtDiscuss);
-  const ytDiscussionsDone = sum(ytDiscussions, (t) => t.iCommented);
-  const cxWorksTotal = Math.max(0, cxWorks.length - ignCxWork);
-  const cxWorksDone = sum(cxWorks, (w) => w.submitted);
-  const cxDiscussionsTotal = Math.max(0, cxDiscussions.length - ignCxDiscuss);
-  const cxDiscussionsDone = sum(cxDiscussions, (t) => t.iReplied);
-  const cxStudentTopics = sum(cxCourses.flatMap((c) => c.discussions || []), (t) => !t.isTeacherTopic);
-
-  const officialTotal = ytAssignmentsTotal + ytDiscussionsTotal + cxWorksTotal + cxDiscussionsTotal;
-  const officialDone = ytAssignmentsDone + ytDiscussionsDone + cxWorksDone + cxDiscussionsDone;
-  const officialPending = officialTotal - officialDone;
-
-  const allAnnouncements = ytCourses.flatMap((c) => c.announcements || []);
-  const announcementHints = Math.max(0, allAnnouncements.filter((a) => hasActionHint(a.text)).length - ignAnnouncement);
-  const unreadAnnouncements = sum(allAnnouncements, (a) => a.read === false);
+  const officialTotal = ytAssignmentsB.total + ytDiscussionsB.total + cxWorksB.total + cxDiscussionsB.total;
+  const officialDone = ytAssignmentsB.done + ytDiscussionsB.done + cxWorksB.done + cxDiscussionsB.done;
+  const officialPending = Math.max(0, officialTotal - officialDone);
 
   const todos = buildTodos(state);
 
@@ -290,18 +339,24 @@ export function computeStats(state) {
     }
   }
 
+  // 已忽略明细按「当前仍存在的条目」统计，与 ignoredCount 保持同一口径
+  const ignoredBreakdown = { assignment: 0, discussion: 0, classroom: 0, announcement: 0 };
+  for (const t of todos.ignored) {
+    if (Object.prototype.hasOwnProperty.call(ignoredBreakdown, t.category)) ignoredBreakdown[t.category] += 1;
+  }
+
   return {
     officialTotal,
     officialDone,
     officialPending,
-    officialRate: officialTotal ? Math.round((officialDone / officialTotal) * 100) : 100,
-    ytAssignments: { total: ytAssignmentsTotal, done: ytAssignmentsDone, pending: ytAssignmentsTotal - ytAssignmentsDone },
-    ytDiscussions: { total: ytDiscussionsTotal, done: ytDiscussionsDone, pending: ytDiscussionsTotal - ytDiscussionsDone },
-    cxWorks: { total: cxWorksTotal, done: cxWorksDone, pending: cxWorksTotal - cxWorksDone },
-    cxDiscussions: { total: cxDiscussionsTotal, done: cxDiscussionsDone, pending: cxDiscussionsTotal - cxDiscussionsDone },
+    officialRate: officialTotal ? Math.min(100, Math.max(0, Math.round((officialDone / officialTotal) * 100))) : 100,
+    ytAssignments: ytAssignmentsB,
+    ytDiscussions: ytDiscussionsB,
+    cxWorks: cxWorksB,
+    cxDiscussions: cxDiscussionsB,
     cxStudentTopics,
-    classrooms: { total: classroomTotal, done: classroomDone, missed: classroomTotal - classroomDone },
-    announcements: { total: allAnnouncements.length, hints: announcementHints, unread: unreadAnnouncements },
+    classrooms: { total: classroomTotal, done: classroomDone, missed: Math.max(0, classroomTotal - classroomDone) },
+    announcements: { total: announcementsTotal, hints: announcementHints, unread: unreadAnnouncements },
     courses: { yuketang: ytCourses.length, chaoxing: cxCourses.length },
     todos,
     officialTodos: todos.official,
@@ -309,12 +364,7 @@ export function computeStats(state) {
     announcementTodos: todos.announcements,
     ignoredTodos: todos.ignored,
     ignoredCount: todos.ignored.length,
-    ignoredBreakdown: {
-      assignment: ignYtAssign + ignCxWork,
-      discussion: ignYtDiscuss + ignCxDiscuss,
-      classroom: ignClassroom,
-      announcement: ignAnnouncement,
-    },
+    ignoredBreakdown,
     warnings,
   };
 }

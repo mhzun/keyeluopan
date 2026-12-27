@@ -15,7 +15,7 @@ import { CompassRose, EmptyState, PlatformMark } from '@/ui/Brand';
 import { Ring } from '@/ui/Ring';
 import { TodoRow } from '@/ui/TodoRow';
 import { useApp } from '@/lib/app-context';
-import { courseProgress, dateLine, greeting, PLATFORM_LABEL, pendingMapOf, sourceShort, truncate } from '@/lib/format';
+import { courseProgress, dateLine, greeting, pendingKeyOf, PLATFORM_LABEL, pendingMapOf, sourceShort, truncate } from '@/lib/format';
 import { courseSummary } from '@/lib/model.js';
 
 export function OverviewView() {
@@ -75,8 +75,8 @@ export function OverviewView() {
     ...cxCourses.map((c: any, i: number) => ({ c, p: 'chaoxing' as const, i })),
     ...ytCourses.map((c: any, i: number) => ({ c, p: 'yuketang' as const, i })),
   ].sort((a, b) => {
-    const pa = pendingMap.get(`${a.p}:${a.c.courseId}`) || 0;
-    const pb = pendingMap.get(`${b.p}:${b.c.courseId}`) || 0;
+    const pa = pendingMap.get(pendingKeyOf(a.p, a.c)) || 0;
+    const pb = pendingMap.get(pendingKeyOf(b.p, b.c)) || 0;
     if (pa !== pb) return pb - pa;
     return courseProgress(a.c) - courseProgress(b.c);
   });
@@ -151,7 +151,7 @@ export function OverviewView() {
                   学习通 · {cxCourses.length} 门 · {shortStatus(srcCx)}
                 </span>
                 {stats.classroomTodos.length ? (
-                  <button type="button" className="hero-chip alert" onClick={() => goTodos('yuketang')}>
+                  <button type="button" className="hero-chip alert" onClick={() => goTodos('yuketang', 'classroom')}>
                     课堂未签到 {stats.classroomTodos.length}
                   </button>
                 ) : null}
@@ -396,7 +396,7 @@ export function OverviewView() {
           <div className="mini-course-grid">
             {topCourses.map(({ c, p }) => {
               const pct = courseProgress(c);
-              const count = pendingMap.get(`${p}:${c.courseId}`) || 0;
+              const count = pendingMap.get(pendingKeyOf(p, c)) || 0;
               const note = p === 'yuketang' ? (c.unitTotal ? `任务点 ${c.unitDone}/${c.unitTotal}` : `得分 ${c.score ?? 0}`) : `任务点 ${c.pointsDone ?? '—'}/${c.pointsTotal ?? '—'}`;
               return (
                 <button key={c.id} type="button" className={`mini-course tone-${p === 'yuketang' ? 'emerald' : 'blue'}`} onClick={() => openCourse(c.id)}>

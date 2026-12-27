@@ -11,7 +11,11 @@ const SEED_JSON: &str = include_str!("../seed.json");
 static STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
-    STORE_LOCK.get_or_init(|| Mutex::new(())).lock().expect("store lock")
+    // 锁中毒时恢复继续用，避免一次 panic 后所有命令连锁 panic
+    STORE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn seed_state() -> Value {
@@ -73,6 +77,142 @@ pub fn default_state() -> Value {
     st
 }
 
+fn normalize_settings_value(v: &mut Value) {
+    if !v.is_object() {
+        *v = default_settings();
+        return;
+    }
+    let defaults = default_settings();
+    if let (Some(obj), Some(def)) = (v.as_object_mut(), defaults.as_object()) {
+        for (k, dv) in def {
+            obj.entry(k.clone()).or_insert_with(|| dv.clone());
+        }
+    }
+}
+
+fn normalize_source_entry(entry: &mut Value) {
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    if let Some(e) = entry.as_object_mut() {
+        e.entry("status".to_string()).or_insert_with(|| json!("seed"));
+        e.entry("at".to_string()).or_insert(json!(null));
+        e.entry("message".to_string())
+            .or_insert_with(|| json!("尚未同步"));
+        let warnings = e
+            .entry("warnings".to_string())
+            .or_insert_with(|| json!([]));
+        if !warnings.is_array() {
+            *warnings = json!([]);
+        }
+    }
+}
+
+/// 校验并规范化导入的 state：platforms.yuketang/chaoxing 必须为含 courses 数组的对象，
+/// ignored 必须为数组；settings/meta/sources 等运行期字段缺失或类型不对时补齐默认值。
+pub fn normalize_import(mut value: Value) -> Result<Value, String> {
+    if !value.is_object() {
+        return Err("导入数据格式不正确：应为 state 对象".to_string());
+    }
+    {
+        let platforms = value
+            .get("platforms")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "导入数据格式不正确：缺少 platforms 对象".to_string())?;
+        for p in ["yuketang", "chaoxing"] {
+            let entry = platforms
+                .get(p)
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| format!("导入数据格式不正确：platforms.{} 必须为对象", p))?;
+            if !entry.get("courses").map(|c| c.is_array()).unwrap_or(false) {
+                return Err(format!(
+                    "导入数据格式不正确：platforms.{}.courses 必须为数组",
+                    p
+                ));
+            }
+        }
+        if !value.get("ignored").map(|v| v.is_array()).unwrap_or(false) {
+            return Err("导入数据格式不正确：ignored 必须为数组".to_string());
+        }
+    }
+
+    let obj = value.as_object_mut().ok_or_else(|| "导入数据格式不正确：应为 state 对象".to_string())?;
+    let settings = obj
+        .entry("settings".to_string())
+        .or_insert_with(|| Value::Null);
+    normalize_settings_value(settings);
+
+    let meta = obj.entry("meta".to_string()).or_insert_with(|| Value::Null);
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    if let Some(m) = meta.as_object_mut() {
+        let nd = m
+            .entry("notifiedDeadlines".to_string())
+            .or_insert_with(|| json!({}));
+        if !nd.is_object() {
+            *nd = json!({});
+        }
+        let ld = m
+            .entry("lastDigestDate".to_string())
+            .or_insert_with(|| json!(""));
+        if !ld.is_string() {
+            *ld = json!("");
+        }
+    }
+
+    let sources = obj
+        .entry("sources".to_string())
+        .or_insert_with(|| Value::Null);
+    if !sources.is_object() {
+        *sources = json!({});
+    }
+    if let Some(sm) = sources.as_object_mut() {
+        for p in ["yuketang", "chaoxing"] {
+            let entry = sm.entry(p.to_string()).or_insert_with(|| json!({}));
+            normalize_source_entry(entry);
+        }
+    }
+
+    if let Some(platforms) = obj.get_mut("platforms").and_then(|v| v.as_object_mut()) {
+        for p in ["yuketang", "chaoxing"] {
+            if let Some(entry) = platforms.get_mut(p).and_then(|v| v.as_object_mut()) {
+                entry
+                    .entry("platform".to_string())
+                    .or_insert_with(|| json!(p));
+                entry.entry("account".to_string()).or_insert(json!(null));
+            }
+        }
+    }
+
+    obj.entry("schemaVersion".to_string()).or_insert(json!(1));
+    let known = obj
+        .entry("knownPending".to_string())
+        .or_insert_with(|| json!([]));
+    if !known.is_array() {
+        *known = json!([]);
+    }
+    let user = obj.entry("user".to_string()).or_insert_with(|| Value::Null);
+    if !user.is_object() {
+        *user = json!({});
+    }
+    if let Some(u) = user.as_object_mut() {
+        u.entry("name".to_string()).or_insert(json!(""));
+        u.entry("schoolNumber".to_string()).or_insert(json!(""));
+        u.entry("school".to_string()).or_insert(json!(""));
+    }
+    let sync_status = obj
+        .entry("syncStatus".to_string())
+        .or_insert_with(|| Value::Null);
+    if !sync_status.is_object() {
+        *sync_status = json!({
+            "running": false, "current": null, "message": "",
+            "startedAt": null, "finishedAt": null, "results": null
+        });
+    }
+    Ok(value)
+}
+
 /// 加载：文件存在且可解析则用，否则用默认（seed）并立即落盘。
 pub fn load_state(path: &Path) -> Value {
     let _g = lock();
@@ -91,22 +231,9 @@ pub fn load_state(path: &Path) -> Value {
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    // 原子写：先写临时文件再替换（Windows 上用 rename 覆盖已存在文件）
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    match fs::rename(&tmp, path) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            // 回退：直接写
-            let _ = fs::remove_file(&tmp);
-            fs::write(path, serde_json::to_string_pretty(value).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())
-        }
-    }
+    // 原子写：临时文件 + fsync + 原子替换；失败保留旧文件
+    crate::util::atomic_write(path, text.as_bytes())
 }
 
 pub fn save_state(path: &Path, value: &Value) -> Result<(), String> {
@@ -253,11 +380,18 @@ pub fn restore_todo(path: &Path, key: &str) -> Result<Value, String> {
 
 pub fn update_settings(path: &Path, patch: &Map<String, Value>) -> Result<Value, String> {
     mutate(path, |st| {
-        if let Some(settings) = st
-            .as_object_mut()
-            .and_then(|o| o.get_mut("settings"))
-            .and_then(|v| v.as_object_mut())
-        {
+        if !st.is_object() {
+            *st = default_state();
+        }
+        let Some(root) = st.as_object_mut() else {
+            return;
+        };
+        // settings 缺失或类型不对时先规范化成默认对象，再写入补丁
+        let entry = root
+            .entry("settings".to_string())
+            .or_insert_with(default_settings);
+        normalize_settings_value(entry);
+        if let Some(settings) = entry.as_object_mut() {
             for (k, v) in patch {
                 settings.insert(k.clone(), v.clone());
             }

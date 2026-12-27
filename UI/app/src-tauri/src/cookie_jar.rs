@@ -62,11 +62,9 @@ impl CookieJar {
     }
 
     pub fn save(&self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
+        // 原子写：避免崩溃时把 cookie 文件写坏导致掉登录
         if let Ok(text) = serde_json::to_string_pretty(&self.cookies) {
-            let _ = fs::write(&self.path, text);
+            let _ = crate::util::atomic_write(&self.path, text.as_bytes());
         }
     }
 
@@ -84,13 +82,21 @@ impl CookieJar {
         }
     }
 
+    /// RFC 6265 path-match：cookie path 为空时按请求 path 的目录部分（默认路径）。
     fn path_matches(cpath: &str, reqpath: &str) -> bool {
-        if cpath == "/" || cpath.is_empty() {
+        let reqpath = if reqpath.is_empty() { "/" } else { reqpath };
+        let cpath = if cpath.is_empty() {
+            default_cookie_path(reqpath)
+        } else {
+            cpath.to_string()
+        };
+        if reqpath == cpath {
             return true;
         }
-        reqpath == cpath
-            || (reqpath.starts_with(cpath) && reqpath.as_bytes().get(cpath.len()) == Some(&b'/'))
-            || reqpath.starts_with(cpath)
+        if !reqpath.starts_with(&cpath) {
+            return false;
+        }
+        cpath.ends_with('/') || reqpath.as_bytes().get(cpath.len()) == Some(&b'/')
     }
 
     /// 选出当前对 url 有效（域名 / 路径 / secure / 未过期）的 cookie
@@ -426,6 +432,24 @@ mod tests {
         // 过期 cookie 不算 live 快照
         jar.cookies[0].expires = Some(now_ms() - 1000);
         assert!(jar.live_cookie_snapshot(url, "sessionid").is_none());
+    }
+
+    #[test]
+    fn path_match_follows_rfc6265_prefix_boundary() {
+        assert!(CookieJar::path_matches("/", "/anything"));
+        assert!(CookieJar::path_matches("/api", "/api"));
+        assert!(CookieJar::path_matches("/api", "/api/"));
+        assert!(CookieJar::path_matches("/api", "/api/v1"));
+        assert!(CookieJar::path_matches("/api/", "/api/v1"));
+        assert!(!CookieJar::path_matches("/api", "/apixyz"));
+        assert!(!CookieJar::path_matches("/api/", "/api"));
+        assert!(!CookieJar::path_matches("/api", "/v1/api"));
+        // 空 cookie path 按请求 path 的目录部分（RFC 默认路径）
+        assert!(CookieJar::path_matches("", "/dir/page"));
+        assert!(CookieJar::path_matches("", "/dir/other"));
+        assert!(CookieJar::path_matches("", "/"));
+        // 单段路径的 RFC 默认路径是 "/"，因此对 /other 也应命中
+        assert!(CookieJar::path_matches("", "/other"));
     }
 
     #[test]

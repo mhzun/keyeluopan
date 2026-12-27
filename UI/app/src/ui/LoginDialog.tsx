@@ -50,8 +50,7 @@ function mapStage(state: string | undefined | null): Stage {
 }
 
 export function LoginDialog() {
-  const { loginOpen, loginPlatform, closeLogin, runSync } = useApp();
-  const [platform, setPlatform] = useState<'yuketang' | 'chaoxing'>(loginPlatform);
+  const { loginOpen, loginPlatform: platform, openLogin, closeLogin, runSync } = useApp();
   const [stage, setStage] = useState<Stage>('loading');
   const [qrImage, setQrImage] = useState('');
   const [message, setMessage] = useState('');
@@ -191,7 +190,7 @@ export function LoginDialog() {
             size="md"
             value={platform}
             onValueChange={(v) => {
-              setPlatform(v);
+              if (v !== platform) openLogin(v);
             }}
             highlightClassName="bg-white dark:bg-[#2f6a58]"
             options={[

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -53,6 +53,8 @@ pub struct Ctx {
     pub syncing: Arc<AtomicBool>,
     /// 雨课堂会话检查 / 续期 / 登录建立的串行锁（防止并发续期互踢 sessionid）
     pub yt_auth_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 通知点击后待前端取走的跳转目标（一次性；窗口重建导致事件丢失时由 take_pending_navigation 补取）
+    pub pending_nav: Arc<Mutex<Option<toast::NavPayload>>>,
     pub app: tauri::AppHandle,
 }
 
@@ -96,10 +98,14 @@ async fn check_update() -> Value {
     }
 }
 
-/// 下载更新包（流式，带 update-progress 进度事件）。
+/// 下载更新包（流式，带 update-progress 进度事件）。sha256 可选，提供时校验安装包完整性。
 #[tauri::command]
-async fn download_update(app: tauri::AppHandle, url: String) -> Result<Value, String> {
-    update::download_update(&app, &url).await
+async fn download_update(
+    app: tauri::AppHandle,
+    url: String,
+    sha256: Option<String>,
+) -> Result<Value, String> {
+    update::download_update(&app, &url, sha256.as_deref()).await
 }
 
 /// 应用更新：拉起「退出→覆盖自身→重启」辅助脚本，稍延迟退出应用让 IPC 响应送达前端。
@@ -124,12 +130,15 @@ fn ignore_todo(state: tauri::State<'_, Ctx>, key: String) -> Result<Value, Strin
     let updated = store::ignore_todo(&state.state_path, &key)?;
     // 忽略后立即清理通知中心里仍可能残留的该任务提醒/汇总通知
     remind::clear_ignored_todo_toasts(&key);
+    let _ = state.app.emit("state_changed", updated.clone());
     Ok(updated)
 }
 
 #[tauri::command]
 fn restore_todo(state: tauri::State<'_, Ctx>, key: String) -> Result<Value, String> {
-    store::restore_todo(&state.state_path, &key)
+    let updated = store::restore_todo(&state.state_path, &key)?;
+    let _ = state.app.emit("state_changed", updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -137,12 +146,25 @@ fn update_settings(
     state: tauri::State<'_, Ctx>,
     patch: serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
-    store::update_settings(&state.state_path, &patch)
+    let updated = store::update_settings(&state.state_path, &patch)?;
+    let _ = state.app.emit("state_changed", updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
 fn reset_seed(state: tauri::State<'_, Ctx>) -> Result<Value, String> {
-    store::reset_seed(&state.state_path)
+    let updated = store::reset_seed(&state.state_path)?;
+    let _ = state.app.emit("state_changed", updated.clone());
+    Ok(updated)
+}
+
+/// 一次性取出并清空后端记录的通知跳转目标；没有时返回 null。
+#[tauri::command]
+fn take_pending_navigation(state: tauri::State<'_, Ctx>) -> Value {
+    match toast::take_pending_navigation(&state.inner()) {
+        Some(nav) => serde_json::to_value(nav).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
 }
 
 #[tauri::command]
@@ -225,7 +247,7 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     m.is_enabled().map_err(|e| e.to_string())
 }
 
-/// 导入扩展导出的 JSON（支持 {state:...} 包装或裸 state），覆盖落库并返回新 state。
+/// 导入扩展导出的 JSON（支持 {state:...} 包装或裸 state），严格校验并规范化后覆盖落库。
 #[tauri::command]
 fn import_state(state: tauri::State<'_, Ctx>, data: Value) -> Result<Value, String> {
     let inner = if data.get("state").is_some() {
@@ -233,11 +255,11 @@ fn import_state(state: tauri::State<'_, Ctx>, data: Value) -> Result<Value, Stri
     } else {
         data.clone()
     };
-    if !inner.is_object() {
-        return Err("导入数据格式不正确：应为 state 对象".to_string());
-    }
-    store::save_state(&state.state_path, &inner)?;
-    Ok(store::load_state(&state.state_path))
+    let normalized = store::normalize_import(inner)?;
+    store::save_state(&state.state_path, &normalized)?;
+    let updated = store::load_state(&state.state_path);
+    let _ = state.app.emit("state_changed", updated.clone());
+    Ok(updated)
 }
 
 /// 用系统默认浏览器打开外部链接（仅 http/https）。用于「去提交 / 去回复 / 附件 / 进入课程」等按钮。
@@ -336,6 +358,7 @@ pub fn run() {
                 logins: Arc::new(Mutex::new(HashMap::new())),
                 syncing: Arc::new(AtomicBool::new(false)),
                 yt_auth_lock: Arc::new(tokio::sync::Mutex::new(())),
+                pending_nav: Arc::new(Mutex::new(None)),
                 app: app.handle().clone(),
             };
             app.manage(ctx);
@@ -378,6 +401,7 @@ pub fn run() {
             check_reminders,
             badge_count,
             import_state,
+            take_pending_navigation,
             open_url,
             check_update,
             download_update,

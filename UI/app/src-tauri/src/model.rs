@@ -50,12 +50,32 @@ fn as_bool(v: &Value, key: &str) -> bool {
     v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
 }
 
+/// 容错数字解析：接受数字、数字字符串（含小数）与浮点数；非法返回 None。
+pub fn num_value(x: &Value) -> Option<i64> {
+    match x {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i64>()
+                .ok()
+                .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
+        }
+        _ => None,
+    }
+}
+
 fn num_opt(v: &Value, key: &str) -> Option<i64> {
-    v.get(key).and_then(|x| {
-        x.as_i64()
-            .or_else(|| x.as_f64().map(|f| f as i64))
-            .or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok()))
-    })
+    v.get(key).and_then(num_value)
+}
+
+/// 学习通作业待办 key 的 id 段：与前端 workIdOf 一致，优先 id，缺失（或 null）再用 workId。
+pub fn work_id_of(work: &Value) -> String {
+    match work.get("id") {
+        Some(Value::Null) | None => work.get("workId").map(vstr).unwrap_or_default(),
+        Some(v) => vstr(v),
+    }
 }
 
 pub fn has_action_hint(text: &str) -> bool {
@@ -145,7 +165,7 @@ pub fn official_todos(state: &Value) -> Vec<OfficialTodo> {
                     continue;
                 }
                 out.push(OfficialTodo {
-                    key: format!("cx:work:{}:{}", course_id, s(w, "workId")),
+                    key: format!("cx:work:{}:{}", course_id, work_id_of(w)),
                     title: s(w, "title"),
                     course_name: course_name.clone(),
                     category: "assignment".to_string(),
@@ -349,7 +369,7 @@ pub fn csv_rows(state: &Value) -> Vec<Vec<String>> {
             let teacher = s(c, "teacher");
             let url = s(c, "url");
             for w in arr(c, "works") {
-                let key = format!("cx:work:{}:{}", cid, s(w, "workId"));
+                let key = format!("cx:work:{}:{}", cid, work_id_of(w));
                 if as_bool(w, "submitted") {
                     continue;
                 }
@@ -441,9 +461,29 @@ pub fn state_courses_count(state: &Value, platform: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::course_id_from_todo_key;
+    use super::{course_id_from_todo_key, num_value, work_id_of};
+    use serde_json::json;
 
     // 测试用 ID 一律取虚构段 40000000–40999999（脱敏扫描要求）
+    #[test]
+    fn work_id_prefers_id_field_then_work_id() {
+        assert_eq!(work_id_of(&json!({ "id": "40000822", "workId": 40000999 })), "40000822");
+        // id 存在但为空串时按 JS ?? 语义保留空串，不回退 workId
+        assert_eq!(work_id_of(&json!({ "id": "", "workId": "40000999" })), "");
+        assert_eq!(work_id_of(&json!({ "id": null, "workId": "40000999" })), "40000999");
+        assert_eq!(work_id_of(&json!({ "workId": 40000999 })), "40000999");
+        assert_eq!(work_id_of(&json!({})), "");
+    }
+
+    #[test]
+    fn num_value_accepts_numbers_and_numeric_strings() {
+        assert_eq!(num_value(&json!(72)), Some(72));
+        assert_eq!(num_value(&json!(72.9)), Some(72));
+        assert_eq!(num_value(&json!("72")), Some(72));
+        assert_eq!(num_value(&json!("72.5")), Some(72));
+        assert_eq!(num_value(&json!("abc")), None);
+        assert_eq!(num_value(&json!(null)), None);
+    }
     #[test]
     fn todo_key_maps_to_frontend_course_id() {
         // 雨课堂：key 第 3 段是原生 courseId，前端课程 id 为 yt-{courseId}

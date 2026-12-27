@@ -3,7 +3,7 @@
 //  1) 作为扩展页面运行（chrome.storage + 后台 Service Worker 同步）
 //  2) 通过本地 HTTP 直接预览（演示模式：读取种子数据，按钮只做提示）
 import { SEED_STATE } from '../data/seed.js';
-import { computeStats, courseSummary, hasActionHint, todoActionLabel } from '../lib/model.js';
+import { computeStats, courseSummary, hasActionHint, todoActionLabel, courseIdOf } from '../lib/model.js';
 
 const STORAGE_KEY = 'homeworkCompassState';
 const DEMO_KEY = 'homeworkCompassDemoState';
@@ -38,6 +38,9 @@ let ui = { view: 'overview', platform: 'all', query: '', todoTab: 'official', co
 let drawer = null; // { courseId, tab }
 let syncBusy = false;
 let wasRunning = false;
+let pendingSync = null; // { all: boolean, platforms: Set<string> } 排队合并的同步请求
+let lastViewSig = '';
+let lastRenderDateKey = '';
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -113,15 +116,28 @@ function countdownInfo(ms) {
   if (hours >= 1) return { text: `已截止 ${hours} 小时`, tone: 'danger', overdue: true };
   return { text: `已截止 ${mins} 分钟`, tone: 'danger', overdue: true };
 }
+function dayKeyOf(ms) {
+  const p = partsOf(ms, { year: 'numeric', month: '2-digit', day: '2-digit' });
+  return `${p.year}-${p.month}-${p.day}`;
+}
 function refreshCountdowns() {
+  let needsRender = false;
   $$('[data-deadline]').forEach((el) => {
     const ms = Number(el.dataset.deadline);
     if (!ms) return;
     const c = countdownInfo(ms);
+    const prevAttr = el.dataset.overdue;
+    if (prevAttr != null && (prevAttr === '1') !== c.overdue) needsRender = true;
+    el.dataset.overdue = c.overdue ? '1' : '0';
     el.textContent = c.text;
     el.classList.remove('tone-danger', 'tone-warn', 'tone-ok', 'tone-none');
     el.classList.add('tone-' + c.tone);
   });
+  // 截止状态翻转（未截止 → 已截止）或跨天（上海时区）时整页重绘，
+  // 让“已过截止”计数、行样式和日期问候语同步更新
+  const today = dayKeyOf(Date.now());
+  if (lastRenderDateKey && today !== lastRenderDateKey) needsRender = true;
+  if (needsRender && state) render();
 }
 
 function sourceShort(src) {
@@ -224,63 +240,115 @@ async function toggleTheme() {
   await updateSettings({ theme: resolvedTheme() === 'dark' ? 'light' : 'dark' });
 }
 
+function normalizeSyncRequest(platform) {
+  if (Array.isArray(platform)) {
+    const list = platform.filter(Boolean);
+    if (!list.length) return { all: true, platforms: new Set() };
+    return { all: false, platforms: new Set(list) };
+  }
+  if (!platform) return { all: true, platforms: new Set() };
+  return { all: false, platforms: new Set([platform]) };
+}
+
+function mergePendingSync(req) {
+  if (!pendingSync) pendingSync = { all: false, platforms: new Set() };
+  if (req.all) {
+    pendingSync.all = true;
+    pendingSync.platforms.clear();
+  } else if (!pendingSync.all) {
+    for (const p of req.platforms) pendingSync.platforms.add(p);
+  }
+}
+
+function flushPendingSync() {
+  if (!pendingSync || syncBusy || isSyncing()) return;
+  const req = pendingSync;
+  pendingSync = null;
+  triggerSync(req.all ? undefined : Array.from(req.platforms));
+}
+
 async function triggerSync(platform) {
-  if (isSyncing()) return;
   if (!hasChrome) {
     toast('预览模式：请把 extension 文件夹作为「已解压的扩展程序」加载到 Chrome / Edge，即可同步真实数据。', 'ok');
     return;
   }
+  const initial = normalizeSyncRequest(platform);
+  // 正在同步时不丢弃请求，按平台合并排队；当前同步结束后自动补跑一次
+  if (syncBusy || isSyncing()) {
+    mergePendingSync(initial);
+    return;
+  }
   syncBusy = true;
   refreshSyncChrome();
-  let toastMsg = '';
-  let toastTone = 'ok';
   try {
-    const platforms = platform ? [platform] : ['yuketang', 'chaoxing'];
-    const res = await chrome.runtime.sendMessage({ type: 'SYNC', platforms });
-    if (!res || typeof res !== 'object') {
-      toastMsg = '同步没有返回结果，请稍后重试';
-      toastTone = 'error';
-    } else {
-      const parts = [];
-      let anyFail = false;
-      for (const p of Object.keys(res.results || {})) {
-        const r = res.results[p];
-        const label = PLATFORM_LABEL[p] || p;
-        if (r.ok) parts.push(`${label} ${r.courses} 门课程${r.warnings ? `（${r.warnings} 项提示）` : ''}`);
-        else { anyFail = true; parts.push(`${label}失败：${r.message || '未知原因'}`); }
+    let req = initial;
+    for (;;) {
+      let toastMsg = '';
+      let toastTone = 'ok';
+      let requestFailed = false;
+      try {
+        const platforms = req.all ? undefined : Array.from(req.platforms);
+        const res = await chrome.runtime.sendMessage({ type: 'SYNC', platforms });
+        if (!res || typeof res !== 'object') {
+          toastMsg = '同步没有返回结果，请稍后重试';
+          toastTone = 'error';
+        } else {
+          const parts = [];
+          let anyFail = false;
+          for (const p of Object.keys(res.results || {})) {
+            const r = res.results[p];
+            const label = PLATFORM_LABEL[p] || p;
+            if (r.ok) parts.push(`${label} ${r.courses} 门课程${r.warnings ? `（${r.warnings} 项提示）` : ''}`);
+            else { anyFail = true; parts.push(`${label}失败：${r.message || '未知原因'}`); }
+          }
+          toastMsg = (res.ok ? (anyFail ? '部分完成 · ' : '同步完成 · ') : '同步失败 · ') + parts.join(' ｜ ');
+          if (res.ok && res.newTodos && res.newTodos.length) toastMsg += ` · 新增 ${res.newTodos.length} 项待办`;
+          toastTone = res.ok ? (anyFail ? 'error' : 'ok') : 'error';
+        }
+      } catch (e) {
+        toastMsg = '同步请求失败：' + (e.message || e);
+        toastTone = 'error';
+        requestFailed = true;
       }
-      toastMsg = (res.ok ? (anyFail ? '部分完成 · ' : '同步完成 · ') : '同步失败 · ') + parts.join(' ｜ ');
-      if (res.ok && res.newTodos && res.newTodos.length) toastMsg += ` · 新增 ${res.newTodos.length} 项待办`;
-      toastTone = res.ok ? (anyFail ? 'error' : 'ok') : 'error';
+      if (toastMsg) toast(toastMsg, toastTone);
+      if (requestFailed) {
+        pendingSync = null;
+        break;
+      }
+      if (!pendingSync) break;
+      req = pendingSync;
+      pendingSync = null;
     }
-  } catch (e) {
-    toastMsg = '同步请求失败：' + (e.message || e);
-    toastTone = 'error';
   } finally {
     syncBusy = false;
   }
   refreshSyncChrome();
   render();
-  if (toastMsg) toast(toastMsg, toastTone);
 }
 
 async function resetSeed() {
-  if (!window.confirm('确定恢复为初始快照（虚构演示数据）吗？\n当前同步得到的最新数据与待办基线将被覆盖（外观偏好会保留）。')) return;
+  if (!window.confirm('确定恢复为初始快照（虚构演示数据）吗？\n当前同步得到的最新数据与待办基线将被覆盖（偏好设置会保留）。')) return;
   if (hasChrome) {
     try {
       const r = await chrome.runtime.sendMessage({ type: 'RESET_SEED' });
-      if (r && r.ok) toast('已恢复为初始快照', 'ok');
-      else toast((r && r.message) || '恢复失败', 'error');
+      if (r && r.ok) {
+        if (r.state) {
+          state = r.state;
+          afterStateChange();
+        }
+        toast('已恢复为初始快照', 'ok');
+      } else toast((r && r.message) || '恢复失败', 'error');
     } catch (e) {
       toast('恢复失败：' + (e.message || e), 'error');
     }
   } else {
-    const theme = state.settings.theme;
+    const keepSettings = { ...DEFAULT_SETTINGS, ...(state.settings || {}) };
     state = makeDemoState();
-    state.settings.theme = theme;
+    state.settings = keepSettings;
     persistDemo();
     applyTheme();
     render();
+    maybeAutoLogin();
     toast('已恢复为初始快照（预览）', 'ok');
   }
 }
@@ -294,9 +362,31 @@ function openExternal(url) {
 // ---------------------------------------------------------------------------
 // 扫码登录：登录态失效时自动发起（两个平台可同时出码），确认后自动关窗并同步
 // ---------------------------------------------------------------------------
-let loginPanels = {}; // platform -> { session, startedAt, stopped }
+let loginPanels = {}; // platform -> { session, startedAt, stopped, refreshing, lastSig }
 let loginPollTimer = null;
-const autoLoginTried = {}; // platform -> true（本轮登录态失效已自动发起过）
+let loginPollBusy = false;
+const autoLoginTried = {}; // platform -> true（本轮登录态失效已自动发起过 / 用户已手动关闭）
+const loginFlowSeq = {}; // platform -> 最近一次发起/关闭序号，防止过期响应覆盖或复活面板
+const loginStarting = {}; // platform -> 正在等待 LOGIN_START 回执的序号
+
+function loginSessionSig(session, stateName) {
+  const s = session || {};
+  return [stateName || s.state || '', s.message || '', s.nickname || '', s.qrImage || '', s.expiresAt || 0].join('|');
+}
+
+async function sendLoginStop(platform) {
+  if (!hasChrome) return;
+  try { await chrome.runtime.sendMessage({ type: 'LOGIN_STOP', platform }); } catch (e) { /* ignore */ }
+}
+
+function syncLoginTimer() {
+  const active = Object.values(loginPanels).some((en) => en && !en.stopped);
+  if (active && !loginPollTimer) loginPollTimer = setInterval(loginPollTick, 2000);
+  if (!active && loginPollTimer) {
+    clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+}
 
 const LOGIN_STATE_TEXT = {
   starting: '正在打开登录页并获取二维码…',
@@ -328,7 +418,7 @@ function loginBlockHtml(platform) {
     <div class="login-block-head">
       <div><strong>${esc(label)}</strong><p class="login-status ${st}">${esc(session.message || text)}${session.nickname ? ` · ${esc(session.nickname)}` : ''}</p></div>
       <div class="login-head-actions">
-        ${hasQr && (st === 'waiting' || st === 'expired') ? `<button type="button" class="btn btn-ghost btn-sm" data-act="login-refresh" data-platform="${platform}">刷新二维码</button>` : ''}
+        ${(st === 'waiting' || st === 'scanned' || st === 'expired') ? `<button type="button" class="btn btn-ghost btn-sm" data-act="login-refresh" data-platform="${platform}">刷新二维码</button>` : ''}
         ${(st === 'error' || st === 'dead') ? `<button type="button" class="btn btn-primary btn-sm" data-act="login-start" data-platform="${platform}">重试</button>` : ''}
         <button type="button" class="btn btn-ghost btn-sm" data-act="login-close" data-platform="${platform}">关闭</button>
       </div>
@@ -351,52 +441,60 @@ function loginPanelHtml() {
 }
 
 function ensureLoginPoll() {
-  if (loginPollTimer) return;
-  if (!Object.keys(loginPanels).length) return;
-  loginPollTimer = setInterval(loginPollTick, 2000);
+  syncLoginTimer();
 }
 
 async function loginPollTick() {
-  const keys = Object.keys(loginPanels);
-  if (!keys.length) {
-    clearInterval(loginPollTimer);
-    loginPollTimer = null;
-    return;
+  if (loginPollBusy) return;
+  loginPollBusy = true;
+  try {
+    const keys = Object.keys(loginPanels);
+    if (!keys.length) {
+      syncLoginTimer();
+      return;
+    }
+    let changed = false;
+    for (const platform of keys) {
+      const entry = loginPanels[platform];
+      if (!entry || entry.stopped) continue;
+      try {
+        const r = await chrome.runtime.sendMessage({ type: 'LOGIN_STATUS', platform });
+        // 轮询期间面板可能已被关闭 / 重开 / 刷新，只接受仍属于当前面板的结果
+        if (loginPanels[platform] !== entry || entry.stopped) continue;
+        if (!r || !r.ok) continue;
+        if (r.session) entry.session = r.session;
+        const st = r.state || (r.session && r.session.state) || 'starting';
+        const sig = loginSessionSig(entry.session, st);
+        if (sig !== entry.lastSig) {
+          entry.lastSig = sig;
+          changed = true;
+        }
+        if (st === 'starting' && Date.now() - entry.startedAt > 45000) {
+          entry.session = { platform, state: 'error', qrImage: '', message: '获取二维码超时（45 秒）。请打开 edge://extensions → 课业罗盘 → service worker 控制台，把 [课业罗盘] 日志发给我们排查。' };
+          entry.stopped = true;
+          entry.lastSig = loginSessionSig(entry.session, 'error');
+          // 清理后台会话与隐藏窗口，避免超时后仍残留最小化窗口
+          sendLoginStop(platform);
+          toast('获取二维码超时，请在扩展的 service worker 控制台查看日志', 'error');
+          changed = true;
+          continue;
+        }
+        if (st === 'confirmed') {
+          delete loginPanels[platform];
+          autoLoginTried[platform] = false;
+          toast(`${PLATFORM_LABEL[platform]}登录成功，开始同步…`, 'ok');
+          changed = true;
+          triggerSync(platform);
+          continue;
+        }
+        if (st === 'error' || st === 'dead' || st === 'expired') entry.stopped = true;
+      } catch (e) { /* ignore */ }
+    }
+    syncLoginTimer();
+    if (changed) render();
+  } finally {
+    loginPollBusy = false;
   }
-  let changed = false;
-  for (const platform of keys) {
-    const entry = loginPanels[platform];
-    if (entry.stopped) continue;
-    try {
-      const r = await chrome.runtime.sendMessage({ type: 'LOGIN_STATUS', platform });
-      if (!r || !r.ok) continue;
-      if (r.session) entry.session = r.session;
-      const st = r.state;
-      const sig = st + '|' + (r.session && r.session.qrImage ? r.session.qrImage.length : 0) + '|' + (r.session && r.session.message ? r.session.message : '') + '|' + (r.session && r.session.nickname ? r.session.nickname : '');
-      if (sig !== entry.lastSig) {
-        entry.lastSig = sig;
-        changed = true;
-      }
-      if (st === 'starting' && Date.now() - entry.startedAt > 45000) {
-        entry.session = { platform, state: 'error', qrImage: '', message: '获取二维码超时（45 秒）。请打开 edge://extensions → 课业罗盘 → service worker 控制台，把 [课业罗盘] 日志发给我们排查。' };
-        entry.stopped = true;
-        toast('获取二维码超时，请在扩展的 service worker 控制台查看日志', 'error');
-        changed = true;
-        continue;
-      }
-      if (st === 'confirmed') {
-        delete loginPanels[platform];
-        autoLoginTried[platform] = false;
-        toast(`${PLATFORM_LABEL[platform]}登录成功，开始同步…`, 'ok');
-        changed = true;
-        triggerSync(platform);
-        continue;
-      }
-      if (st === 'error' || st === 'dead') entry.stopped = true;
-      changed = true;
-    } catch (e) { /* ignore */ }
-  }
-  if (changed) render();
 }
 
 async function startLoginFlow(platform, auto) {
@@ -404,30 +502,74 @@ async function startLoginFlow(platform, auto) {
     if (!auto) toast('预览模式无法扫码登录，请加载扩展后使用', 'error');
     return;
   }
+  // 手动发起会递增序号并覆盖此前自动发起的流程；关闭面板同样递增序号使旧回执失效
+  const seq = (loginFlowSeq[platform] || 0) + 1;
+  loginFlowSeq[platform] = seq;
+  loginStarting[platform] = seq;
+  if (auto) autoLoginTried[platform] = true;
   try {
     const r = await chrome.runtime.sendMessage({ type: 'LOGIN_START', platform });
+    if (loginFlowSeq[platform] !== seq) return;
     if (!r || !r.ok) {
-      if (!auto) toast((r && r.message) || '发起登录失败', 'error');
+      const message = (r && r.message) || '发起登录失败';
+      const entry = loginPanels[platform];
+      if (entry) {
+        entry.session = { ...(entry.session || {}), platform, state: 'error', message, qrImage: '' };
+        entry.stopped = true;
+        entry.lastSig = loginSessionSig(entry.session, 'error');
+        syncLoginTimer();
+        render();
+      }
+      if (!auto) toast(message, 'error');
       return;
     }
+    if (auto) {
+      const src = state && state.sources && state.sources[platform];
+      if (!src || src.status !== 'login_required') {
+        // 等待回执期间登录态已经恢复，撤销这次自动发起的登录，避免面板“复活”
+        sendLoginStop(platform);
+        return;
+      }
+    }
     autoLoginTried[platform] = true;
-    loginPanels[platform] = { session: { platform, state: 'starting', message: '正在打开登录页并获取二维码…', qrImage: '' }, startedAt: Date.now(), stopped: false };
+    const session = { platform, state: 'starting', message: '正在打开登录页并获取二维码…', qrImage: '' };
+    loginPanels[platform] = {
+      session,
+      startedAt: Date.now(),
+      stopped: false,
+      refreshing: false,
+      lastSig: loginSessionSig(session, 'starting'),
+    };
     if (!auto) toast(`正在发起${PLATFORM_LABEL[platform] || platform}扫码登录…`, 'ok');
     render();
     ensureLoginPoll();
   } catch (e) {
-    if (!auto) toast('发起登录失败：' + (e.message || e) + '（请确认扩展已重新加载到最新版本）', 'error');
+    if (loginFlowSeq[platform] !== seq) return;
+    const message = '发起登录失败：' + (e.message || e) + '（请确认扩展已重新加载到最新版本）';
+    const entry = loginPanels[platform];
+    if (entry) {
+      entry.session = { ...(entry.session || {}), platform, state: 'error', message, qrImage: '' };
+      entry.stopped = true;
+      entry.lastSig = loginSessionSig(entry.session, 'error');
+      syncLoginTimer();
+      render();
+    }
+    if (!auto) toast(message, 'error');
+  } finally {
+    if (loginStarting[platform] === seq) delete loginStarting[platform];
   }
 }
 
 /** 登录态失效时自动发起扫码登录（无需点按钮）；恢复登录 / 同步成功后自动收起扫码卡片 */
 function maybeAutoLogin() {
   if (!hasChrome || !state) return;
+  let changed = false;
   for (const p of ['yuketang', 'chaoxing']) {
     const src = (state.sources && state.sources[p]) || {};
     if (src.status === 'login_required') {
       if (loginPanels[p]) continue;
       if (autoLoginTried[p]) continue;
+      if (loginStarting[p]) continue;
       if (isSyncing()) continue;
       toast(`检测到${PLATFORM_LABEL[p]}登录态失效，正在自动获取扫码二维码…`, 'ok');
       startLoginFlow(p, true);
@@ -435,40 +577,85 @@ function maybeAutoLogin() {
       if (autoLoginTried[p]) autoLoginTried[p] = false;
       if (loginPanels[p]) {
         delete loginPanels[p];
-        if (!Object.keys(loginPanels).length && loginPollTimer) {
-          clearInterval(loginPollTimer);
-          loginPollTimer = null;
-        }
+        loginFlowSeq[p] = (loginFlowSeq[p] || 0) + 1;
+        sendLoginStop(p);
+        changed = true;
       }
     }
+  }
+  if (changed) {
+    syncLoginTimer();
+    render();
   }
 }
 
 async function refreshLoginFlow(platform) {
   if (!hasChrome) return;
+  const entry = loginPanels[platform];
+  if (!entry || entry.refreshing) return;
+  entry.refreshing = true;
+  entry.stopped = false;
+  entry.startedAt = Date.now();
+  // 立即切到 starting 给用户反馈，随后由 LOGIN_REFRESH 回执与轮询更新真实状态
+  entry.session = { ...(entry.session || {}), platform, state: 'starting', qrImage: '', message: '正在刷新二维码…' };
+  entry.lastSig = loginSessionSig(entry.session, 'starting');
+  syncLoginTimer();
+  render();
   try {
     const r = await chrome.runtime.sendMessage({ type: 'LOGIN_REFRESH', platform });
-    if (r && r.ok && r.session && loginPanels[platform]) {
-      loginPanels[platform].session = r.session;
-      loginPanels[platform].stopped = false;
+    if (loginPanels[platform] !== entry) return;
+    if (r && r.session) {
+      const session = r.session;
+      const st = r.state || session.state || '';
+      if (st === 'confirmed') {
+        delete loginPanels[platform];
+        autoLoginTried[platform] = false;
+        entry.refreshing = false;
+        toast(`${PLATFORM_LABEL[platform]}登录成功，开始同步…`, 'ok');
+        syncLoginTimer();
+        render();
+        triggerSync(platform);
+        return;
+      }
+      entry.session = session;
+      entry.lastSig = loginSessionSig(session, st);
+      entry.stopped = !(st === 'starting' || st === 'waiting' || st === 'scanned');
+      if (!r.ok) toast(r.message || '刷新二维码失败', 'error');
+      syncLoginTimer();
       render();
-    } else toast((r && r.message) || '刷新二维码失败', 'error');
+    } else {
+      const message = (r && r.message) || '刷新二维码失败，请重试';
+      entry.session = { ...(entry.session || {}), platform, state: 'error', qrImage: '', message };
+      entry.stopped = true;
+      entry.lastSig = loginSessionSig(entry.session, 'error');
+      toast(message, 'error');
+      syncLoginTimer();
+      render();
+    }
   } catch (e) {
-    toast('刷新二维码失败：' + (e.message || e), 'error');
+    if (loginPanels[platform] !== entry) return;
+    const message = '刷新二维码失败：' + (e.message || e);
+    entry.session = { ...(entry.session || {}), platform, state: 'error', qrImage: '', message };
+    entry.stopped = true;
+    entry.lastSig = loginSessionSig(entry.session, 'error');
+    toast(message, 'error');
+    syncLoginTimer();
+    render();
+  } finally {
+    if (loginPanels[platform] === entry) entry.refreshing = false;
   }
 }
 
 async function closeLoginFlow(platform) {
+  loginFlowSeq[platform] = (loginFlowSeq[platform] || 0) + 1;
   delete loginPanels[platform];
-  autoLoginTried[platform] = false;
+  // 用户主动关闭后保持自动登录抑制，直到平台登录态恢复，避免状态变化时面板又被自动弹回来
+  autoLoginTried[platform] = true;
+  syncLoginTimer();
+  render();
   if (hasChrome) {
     try { await chrome.runtime.sendMessage({ type: 'LOGIN_STOP', platform }); } catch (e) { /* ignore */ }
   }
-  if (!Object.keys(loginPanels).length && loginPollTimer) {
-    clearInterval(loginPollTimer);
-    loginPollTimer = null;
-  }
-  render();
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +773,7 @@ function currentViewFromHash() {
 
 function render() {
   if (!state) return;
+  lastRenderDateKey = dayKeyOf(Date.now());
   const stats = computeStats(state);
 
   $$('#nav .nav-item').forEach((a) => a.classList.toggle('active', a.dataset.view === ui.view));
@@ -623,6 +811,26 @@ function render() {
   if (drawer) renderDrawer();
 }
 
+function escCssAttr(s) {
+  return String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+function viewFocusSelector(el) {
+  if (!el || el === document.body) return '';
+  if (el.id && /^[A-Za-z][\w-]*$/.test(el.id)) return '#' + el.id;
+  const parts = [];
+  for (const attr of ['data-act', 'data-key', 'data-platform', 'data-tab', 'data-filter', 'data-course-id', 'data-drawer-tab']) {
+    if (el.hasAttribute && el.hasAttribute(attr)) parts.push(`[${attr}="${escCssAttr(el.getAttribute(attr))}"]`);
+  }
+  if (el.name) parts.push(`[name="${escCssAttr(el.name)}"]`);
+  if (el.tagName === 'INPUT' && (el.type === 'radio' || el.type === 'checkbox') && el.value) {
+    parts.push(`[value="${escCssAttr(el.value)}"]`);
+  }
+  if (!parts.length && el.tagName === 'A' && el.hasAttribute && el.hasAttribute('href')) {
+    return `a[href="${escCssAttr(el.getAttribute('href'))}"]`;
+  }
+  return parts.length ? parts.join('') : '';
+}
+
 function renderView(statsArg) {
   const stats = statsArg || computeStats(state);
   const root = $('#viewRoot');
@@ -633,7 +841,38 @@ function renderView(statsArg) {
   else if (ui.view === 'courses') html = renderCourses(stats);
   else if (ui.view === 'insights') html = renderInsights(stats);
   else html = renderSettings(stats);
-  root.innerHTML = staleBackendHtml() + html;
+  const fullHtml = staleBackendHtml() + html;
+  const sig = ui.view + '\n' + fullHtml;
+  // 内容未变时不重写 DOM，避免无意义地打断焦点、下拉框和滚动位置
+  if (sig === lastViewSig && root.childNodes.length) return;
+
+  const activeEl = document.activeElement && root.contains(document.activeElement) ? document.activeElement : null;
+  const selector = activeEl ? viewFocusSelector(activeEl) : '';
+  let selStart = null;
+  let selEnd = null;
+  if (activeEl && typeof activeEl.selectionStart === 'number') {
+    try { selStart = activeEl.selectionStart; selEnd = activeEl.selectionEnd; } catch (e) { /* ignore */ }
+  }
+  const scrollX = window.scrollX;
+  const scrollY = window.scrollY;
+  const rootScrollTop = root.scrollTop;
+  const rootScrollLeft = root.scrollLeft;
+
+  root.innerHTML = fullHtml;
+  lastViewSig = sig;
+
+  if (root.scrollTop !== rootScrollTop) root.scrollTop = rootScrollTop;
+  if (root.scrollLeft !== rootScrollLeft) root.scrollLeft = rootScrollLeft;
+  if (selector) {
+    const nextEl = root.querySelector(selector);
+    if (nextEl && typeof nextEl.focus === 'function') {
+      try {
+        nextEl.focus({ preventScroll: true });
+        if (selStart != null && typeof nextEl.setSelectionRange === 'function') nextEl.setSelectionRange(selStart, selEnd);
+      } catch (e) { /* ignore */ }
+    }
+  }
+  if (window.scrollX !== scrollX || window.scrollY !== scrollY) window.scrollTo(scrollX, scrollY);
 }
 
 // 后台 Service Worker 版本过旧时（例如扩展更新后没重新加载），给出明确指引
@@ -938,7 +1177,7 @@ function miniCourseHtml(c, p, pendingMap) {
   const note = p === 'yuketang'
     ? (c.unitTotal ? `任务点 ${c.unitDone}/${c.unitTotal}` : `得分 ${c.score ?? 0}`)
     : `任务点 ${c.pointsDone ?? '—'}/${c.pointsTotal ?? '—'}`;
-  return `<button type="button" class="mini-course" data-act="open-course" data-course-id="${esc(c.id)}">
+  return `<button type="button" class="mini-course" data-act="open-course" data-course-id="${esc(courseIdOf(c))}">
     <div class="mini-course-top"><span class="tag ${p === 'yuketang' ? 'tag-yt' : 'tag-cx'}">${PLATFORM_LABEL[p]}</span>${pending ? `<span class="pending-chip">待办 ${pending}</span>` : `<span class="pending-chip zero">无待办</span>`}</div>
     <h4>${esc(c.name)}</h4>
     <p>${esc(c.teacher || '教师未标注')}${c.className ? ' · ' + esc(c.className) : ''}</p>
@@ -1008,7 +1247,7 @@ function courseCardHtml(c, p, pendingMap) {
       <div><b>${s.teacherTopicsDone}<em>/${s.teacherTopicsTotal}</em></b><span>教师讨论</span></div>`;
     note = `任务点 ${c.pointsDone ?? '—'}/${c.pointsTotal ?? '—'} · 考试 ${s.examsTotal} · 任务 ${s.tasksTotal}`;
   }
-  return `<article class="course-card ${p === 'chaoxing' ? 'cx' : ''}" data-act="open-course" data-course-id="${esc(c.id)}" tabindex="0" role="button" aria-label="查看《${esc(c.name)}》详情">
+  return `<article class="course-card ${p === 'chaoxing' ? 'cx' : ''}" data-act="open-course" data-course-id="${esc(courseIdOf(c))}" tabindex="0" role="button" aria-label="查看《${esc(c.name)}》详情">
     <div class="course-top">${platformTag(p)}${pending ? `<span class="pending-chip">${pending} 项待办</span>` : `<span class="pending-chip zero">无待办</span>`}</div>
     <h3>${esc(c.name)}</h3>
     <p class="course-teacher">${esc(c.teacher || '教师未标注')}${c.className ? ` · ${esc(c.className)}` : ''}</p>
@@ -1263,7 +1502,7 @@ function renderSettings(stats) {
 // ---------------------------------------------------------------------------
 function findCourse(courseId) {
   for (const p of ['chaoxing', 'yuketang']) {
-    const c = ((state.platforms[p] && state.platforms[p].courses) || []).find((x) => x.id === courseId);
+    const c = ((state.platforms[p] && state.platforms[p].courses) || []).find((x) => courseIdOf(x) === String(courseId));
     if (c) return { course: c, platform: p };
   }
   return null;

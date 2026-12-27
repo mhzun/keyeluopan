@@ -106,16 +106,144 @@ fn parse_yt_renew(raw: &str) -> Option<YuketangRenew> {
     }
 }
 
+#[cfg(windows)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "DPAPI 加密失败（{}）",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let bytes = unsafe {
+        if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        }
+    };
+    unsafe {
+        let _ = LocalFree(output.pbData as _);
+    }
+    if bytes.is_empty() {
+        return Err("DPAPI 加密返回空数据".to_string());
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "DPAPI 解密失败（{}）",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let bytes = unsafe {
+        if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        }
+    };
+    unsafe {
+        let _ = LocalFree(output.pbData as _);
+    }
+    Ok(bytes)
+}
+
+/// 续期凭据落盘编码：Windows 用 DPAPI（当前用户）加密后存 `{"v":2,"dpapi":"<base64>"}`；
+/// 非 Windows 保持旧明文格式。
+fn encode_renew_store(creds: &YuketangRenew) -> Result<String, String> {
+    let plain = serde_json::to_vec(creds).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let encrypted = dpapi_protect(&plain)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(encrypted);
+        serde_json::to_string(&json!({ "v": 2, "dpapi": b64 })).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8(plain).map_err(|e| e.to_string())
+    }
+}
+
+/// 读取续期凭据：兼容旧版明文 `{userId, auth}`，新版 DPAPI 密文信封。
+fn decode_renew_store(raw: &str) -> Option<YuketangRenew> {
+    if let Some(creds) = parse_yt_renew(raw) {
+        return Some(creds);
+    }
+    #[cfg(windows)]
+    {
+        let env: Value = serde_json::from_str(raw).ok()?;
+        if env.get("v").and_then(|x| x.as_u64()) != Some(2) {
+            return None;
+        }
+        let b64 = env.get("dpapi")?.as_str()?;
+        let encrypted = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        let plain = dpapi_unprotect(&encrypted).ok()?;
+        let text = String::from_utf8(plain).ok()?;
+        parse_yt_renew(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn load_yt_renew_file(path: &std::path::Path) -> Option<YuketangRenew> {
-    parse_yt_renew(&fs::read_to_string(path).ok()?)
+    decode_renew_store(&fs::read_to_string(path).ok()?)
 }
 
 fn save_yt_renew_file(path: &std::path::Path, creds: &YuketangRenew) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string(creds).map_err(|e| e.to_string())?;
-    fs::write(path, text).map_err(|e| e.to_string())
+    let text = encode_renew_store(creds)?;
+    // 原子写：避免崩溃时把凭据文件写坏
+    crate::util::atomic_write(path, text.as_bytes())
 }
 
 fn load_yt_renew(ctx: &Ctx) -> Option<YuketangRenew> {
@@ -978,6 +1106,28 @@ mod tests {
         let loaded = load_yt_renew_file(&path).expect("saved credentials should load");
         assert_eq!(loaded.user_id, creds.user_id);
         assert_eq!(loaded.auth, creds.auth);
+        #[cfg(windows)]
+        {
+            let raw = fs::read_to_string(&path).unwrap();
+            let env: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(env.get("v").and_then(|x| x.as_u64()), Some(2), "Windows 应写 DPAPI 信封");
+            assert!(env.get("dpapi").and_then(|x| x.as_str()).is_some());
+            assert!(!raw.contains(&creds.auth), "密文文件不应出现明文 Auth");
+        }
+        // 旧版明文格式必须仍可读取（升级兼容）
+        fs::write(&path, r#"{"userId":"40000042","auth":"fixture-legacy-auth"}"#).unwrap();
+        let legacy = load_yt_renew_file(&path).expect("legacy plaintext credentials should load");
+        assert_eq!(legacy.user_id, "40000042");
+        assert_eq!(legacy.auth, "fixture-legacy-auth");
+        // 再次保存后迁移为新格式
+        save_yt_renew_file(&path, &legacy).unwrap();
+        let migrated = load_yt_renew_file(&path).expect("migrated credentials should load");
+        assert_eq!(migrated.auth, "fixture-legacy-auth");
+        #[cfg(windows)]
+        {
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("fixture-legacy-auth"), "重新保存后应已加密");
+        }
 
         // 非法 / 损坏凭据不会被采用
         fs::write(&path, r#"{"userId":"not-digits","auth":"x"}"#).unwrap();
