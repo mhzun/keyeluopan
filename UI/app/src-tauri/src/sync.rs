@@ -1144,7 +1144,15 @@ pub async fn collect_chaoxing(ctx: &Ctx) -> Result<CollectOutcome, CollectError>
         }
 
         // 考试（解析 exam-list 页面；失败写明 examError，不再静默空数组）
-        let exam_url = cx_find_exam_url(&html, &course_id, &clazzid, &cpi, &stuenc, &work_enc);
+        let exam_url = cx_build_exam_url(
+            &html,
+            &course_id,
+            &clazzid,
+            &cpi,
+            &stuenc,
+            user_id.as_deref().unwrap_or(""),
+            &enc2,
+        );
         match cx_fetch_exams(ctx, &exam_url).await {
             Ok((exams, text)) => {
                 let status = if exams.is_empty() { "none" } else { "some" };
@@ -1642,46 +1650,99 @@ fn cx_parse_exams(html: &str, base_url: &str) -> Result<(Vec<Value>, String), St
             break;
         }
     }
+    if flat.contains("参数传递不正确") {
+        return Err("考试列表参数无效（参数传递不正确）".to_string());
+    }
     if items.is_empty() {
         return Err("未能解析考试列表（页面结构可能已变化）".to_string());
     }
     Ok((items, flat.chars().take(400).collect()))
 }
 
-/// 从 stu 页 HTML 里找考试 iframe 地址（exam-list）；找不到时兜底拼默认地址
-fn cx_find_exam_url(
+/// 构建考试列表（exam-list）地址：
+/// 课程页导航的 data-url 只有 `/exam-ans/mooc2/exam/exam-list`，不带查询参数；
+/// 按 course-stu.js 的规则补齐隐藏令牌，否则服务端会返回「参数传递不正确！」
+fn cx_build_exam_url(
     stu_html: &str,
     course_id: &str,
     clazzid: &str,
     cpi: &str,
     stuenc: &str,
-    work_enc: &str,
+    user_id: &str,
+    enc2: &str,
 ) -> String {
-    if let Ok(re) = regex::Regex::new(r#"(?is)https?://[^"'\s<>\\]+exam-list[^"'\s<>\\]*"#) {
-        if let Some(m) = re.find(stu_html) {
-            let url = m
-                .as_str()
-                .trim_end_matches(|c: char| matches!(c, ')' | ',' | ';' | '}' | ']'))
-                .to_string();
-            if !url.is_empty() {
-                return unescape_amp(&url);
-            }
+    let hid = |id: &str| -> String {
+        // 先锁定对应 input 标签，再从中取 value，兼容属性顺序与单双引号不同
+        re_first(
+            stu_html,
+            &format!(r#"(?is)(<input[^>]*\bid=["']{id}["'][^>]*>)"#),
+        )
+        .and_then(|tag| {
+            regex::Regex::new(r#"(?is)\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+                .ok()
+                .and_then(|re| re.captures(&tag))
+                .and_then(|c| {
+                    c.get(1)
+                        .or_else(|| c.get(2))
+                        .map(|m| m.as_str().to_string())
+                })
+        })
+        .unwrap_or_default()
+    };
+    let with_fallback = |v: String, fallback: &str| -> String {
+        if v.trim().is_empty() {
+            fallback.to_string()
+        } else {
+            v
         }
+    };
+
+    // 优先取导航 data-url（兼容域名/路径变化），缺失时用固定地址
+    let mut base = re_first(
+        stu_html,
+        r#"(?is)data-url\s*=\s*["']([^"']*exam-list[^"']*)["']"#,
+    )
+    .map(|s| unescape_amp(s.trim()))
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| {
+        "https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list".to_string()
+    });
+    if let Some(cut) = base.find('?') {
+        base.truncate(cut);
     }
-    if let Ok(re) = regex::Regex::new(r#"(?is)["'](/[^"'\s<>\\]*exam-list[^"'\s<>\\]*)["']"#) {
-        if let Some(c) = re.captures(stu_html) {
-            if let Some(m) = c.get(1) {
-                return format!("https://mooc1.chaoxing.com{}", unescape_amp(m.as_str()));
-            }
-        }
+    if base.starts_with("//") {
+        base = format!("https:{}", base);
+    } else if base.starts_with('/') {
+        base = format!("https://mooc1.chaoxing.com{}", base);
     }
+
+    let courseid_v = with_fallback(hid("courseid"), course_id);
+    let clazzid_v = with_fallback(hid("clazzid"), clazzid);
+    let cpi_v = with_fallback(hid("cpi"), cpi);
+    let ut_v = with_fallback(hid("heardUt"), "s");
+    let mut t_v = hid("t");
+    if t_v.trim().is_empty() {
+        t_v = crate::util::now_ms().to_string();
+    }
+    let uid_v = with_fallback(hid("userId"), user_id);
+    let enc2_v = with_fallback(hid("enc2"), enc2);
+    let stuenc_v = with_fallback(hid("enc"), stuenc);
+    let exam_enc_v = hid("examEnc");
+    let openc_v = hid("openc");
+
     format!(
-        "https://mooc1.chaoxing.com/mooc2/exam/exam-list?courseId={}&classId={}&cpi={}&ut=s&stuenc={}&enc={}",
-        course_id,
-        clazzid,
-        cpi,
-        stuenc,
-        urlenc(work_enc)
+        "{}?courseid={}&clazzid={}&cpi={}&ut={}&t={}&userId={}&enc2={}&stuenc={}&enc={}&openc={}",
+        base,
+        urlenc(&courseid_v),
+        urlenc(&clazzid_v),
+        urlenc(&cpi_v),
+        urlenc(&ut_v),
+        urlenc(&t_v),
+        urlenc(&uid_v),
+        urlenc(&enc2_v),
+        urlenc(&stuenc_v),
+        urlenc(&exam_enc_v),
+        urlenc(&openc_v),
     )
 }
 
@@ -3073,5 +3134,61 @@ mod tests {
             "https://mooc1.chaoxing.com/"
         )
         .is_err());
+        assert!(cx_parse_exams(
+            "<html><body><div>提示</div><p>参数传递不正确！</p></body></html>",
+            "https://mooc1.chaoxing.com/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_exam_url_carries_hidden_tokens() {
+        let stu = r#"
+          <li dataname="ks">
+            <a href="javascript:void(0);" title="考试"
+               data-url="https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list">考试</a>
+          </li>
+          <input type="hidden" id="courseid" name="courseid" value="268368274"/>
+          <input type="hidden" id="clazzid" name="clazzid" value="157858183"/>
+          <input type="hidden" id="cpi" name="cpi" value="594489941"/>
+          <input type="hidden" id="heardUt" name="heardUt" value="s"/>
+          <input type="hidden" id="userId" name="userId" value="488368236"/>
+          <input type="hidden" value='openc123' id='openc'/>
+          <input type="hidden" id="enc" name="enc" value="stuenc456"/>
+          <input type="hidden" id="examEnc" name="examEnc" value="exam789"/>
+          <input type="hidden" id="t" name="t" value="111"/>
+          <input type="hidden" id="enc2" name="enc2" value="enc2abc"/>
+        "#;
+        let url = cx_build_exam_url(stu, "1", "2", "3", "4", "5", "6");
+        assert!(
+            url.starts_with("https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list?"),
+            "unexpected url: {url}"
+        );
+        for part in [
+            "courseid=268368274",
+            "clazzid=157858183",
+            "cpi=594489941",
+            "ut=s",
+            "t=111",
+            "userId=488368236",
+            "enc2=enc2abc",
+            "stuenc=stuenc456",
+            "enc=exam789",
+            "openc=openc123",
+        ] {
+            assert!(url.contains(part), "missing {part} in {url}");
+        }
+
+        let fallback = cx_build_exam_url("<html></html>", "10", "20", "30", "40", "50", "60");
+        assert!(
+            fallback.starts_with("https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list?"),
+            "unexpected fallback url: {fallback}"
+        );
+        assert!(fallback.contains("courseid=10"));
+        assert!(fallback.contains("clazzid=20"));
+        assert!(fallback.contains("cpi=30"));
+        assert!(fallback.contains("stuenc=40"));
+        assert!(fallback.contains("userId=50"));
+        assert!(fallback.contains("enc2=60"));
     }
 }
