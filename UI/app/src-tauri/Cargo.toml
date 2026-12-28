@@ -1,6 +1,6 @@
 [package]
 name = "homework-compass-app"
-version = "0.4.0"
+version = "0.4.1"
 description = "Homework Compass - Yuketang & Chaoxing homework dashboard (Tauri 2 backend)"
 authors = ["Mohuanzun"]
 edition = "2021"

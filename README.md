@@ -15,7 +15,7 @@
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="许可证：GPL-3.0"></a>
   <a href="./extension/manifest.json"><img src="https://img.shields.io/badge/Browser%20Extension-Manifest%20V3-4285f4.svg" alt="浏览器扩展：Manifest V3"></a>
-  <a href="./UI/app/README.md"><img src="https://img.shields.io/badge/Desktop-Tauri%202%20%7C%20v0.4.0-ff9f43.svg" alt="桌面端：Tauri 2，版本 0.4.0"></a>
+  <a href="./UI/app/README.md"><img src="https://img.shields.io/badge/Desktop-Tauri%202%20%7C%20v0.4.1-ff9f43.svg" alt="桌面端：Tauri 2，版本 0.4.1"></a>
 </p>
 
 > 课业罗盘是一个非官方的个人学习规划工具。它只读取你本人在两大平台中的课程数据，不代替平台提交作业，也不执行课程内写操作。
