@@ -1,5 +1,6 @@
 // 课业罗盘 · 扫码登录（学习通 passport2 / 雨课堂 app-web）
 // 二维码以 data URL 返回给前端 <img>；Cookie 由持久 jar 落盘，重启不丢。
+use crate::cookie_jar::StoredCookie;
 use crate::http;
 use crate::util::now_ms;
 use crate::{Ctx, Platform};
@@ -19,6 +20,9 @@ const YT_WEB_LOGIN_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; char
 const RENEW_FAIL_BACKOFF_MS: i64 = 10 * 60_000;
 /// `/pc/web_login` 成功后服务端下发的长期 sessionid 应约 14 天（1209600s）。
 const YT_LONG_SESSION_TTL_SECS: i64 = 1_209_600;
+/// 会话仍然有效时，最多每 6 小时用保存的 UserID/Auth 主动轮换一次长期 session；
+/// 趁 Auth 尚可用时换新，避免等服务端把旧会话判失效后才续期（那时 Auth 往往已过期）。
+const YT_PROACTIVE_REFRESH_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// 最近一次续期失败记录：(凭据指纹, 失败时间)。指纹只存内存，绝不写日志。
 static RENEW_FAILED: Mutex<Option<(u64, i64)>> = Mutex::new(None);
@@ -254,6 +258,30 @@ fn save_yt_renew(ctx: &Ctx, creds: &YuketangRenew) -> Result<(), String> {
     save_yt_renew_file(&yt_renew_path(ctx), creds)
 }
 
+/// 非敏感会话刷新元数据：只记录上次主动刷新尝试的时间（毫秒），用于跨重启限频。
+fn yt_session_meta_path(ctx: &Ctx) -> PathBuf {
+    ctx.data_dir.join("yuketang_session_meta.json")
+}
+
+fn load_yt_last_refresh_attempt(path: &std::path::Path) -> i64 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("lastAttemptAt").and_then(|x| x.as_i64()))
+        .unwrap_or(0)
+}
+
+fn save_yt_last_refresh_attempt(path: &std::path::Path, at: i64) {
+    let text = json!({ "lastAttemptAt": at }).to_string();
+    let _ = crate::util::atomic_write(path, text.as_bytes());
+}
+
+fn proactive_refresh_due(last_attempt: i64, now: i64) -> bool {
+    last_attempt <= 0
+        || now < last_attempt
+        || now - last_attempt >= YT_PROACTIVE_REFRESH_INTERVAL_MS
+}
+
 /// 构造 /pc/web_login 的 JSON 请求体：ID 可解析为 i64 时保持数字类型（与官方登录页一致）。
 fn yt_web_login_body(creds: &YuketangRenew) -> Value {
     match creds.user_id.parse::<i64>() {
@@ -342,9 +370,28 @@ struct WebLoginOutcome {
     summary: String,
 }
 
+fn yt_session_cookie_snapshot(ctx: &Ctx) -> Vec<StoredCookie> {
+    http::jar_of(ctx, Platform::Yuketang)
+        .lock()
+        .ok()
+        .map(|j| j.snapshot_named("sessionid"))
+        .unwrap_or_default()
+}
+
+fn yt_restore_session_cookie(ctx: &Ctx, saved: &[StoredCookie]) -> bool {
+    http::jar_of(ctx, Platform::Yuketang)
+        .lock()
+        .ok()
+        .map(|mut j| j.restore_named("sessionid", saved))
+        .unwrap_or(false)
+}
+
 /// 单次 POST /pc/web_login（官方口径，不重试）；成功后以响应是否新下发 sessionid 判定，
 /// 不再用「jar 里是否已有 sessionid」以免旧的 12h 会话导致误判成功。
+/// 失败响应（HTML 登录页）会带 `Set-Cookie: sessionid=; Max-Age=0`，因此未换到新会话时
+/// 必须恢复请求前的 sessionid，绝不能因为一次续期失败把可能仍有效的会话删掉。
 async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
+    let saved_sid = yt_session_cookie_snapshot(ctx);
     let before: Option<SessionSnap> = http::jar_of(ctx, Platform::Yuketang)
         .lock()
         .ok()
@@ -367,6 +414,11 @@ async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
                 .ok()
                 .and_then(|j| j.live_cookie_snapshot(YT_USERINFO_URL, "sessionid"));
             let new_session = session_newly_issued(before.as_ref(), after.as_ref());
+            let restored = if new_session {
+                false
+            } else {
+                yt_restore_session_cookie(ctx, &saved_sid)
+            };
             let ttl_secs = session_ttl_secs(after.as_ref(), now);
             let has_sid = after.is_some();
             let ct = resp
@@ -388,7 +440,7 @@ async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
                         })
                 });
             let summary = format!(
-                "POST /pc/web_login => http {} ct={} body_ok={} new_session={} sessionid={} ttl={}",
+                "POST /pc/web_login => http {} ct={} body_ok={} new_session={} sessionid={} ttl={}{}",
                 resp.status,
                 if ct.is_empty() { "-" } else { &ct },
                 match body_ok {
@@ -401,6 +453,11 @@ async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
                 ttl_secs
                     .map(|s| format!("{}s", s))
                     .unwrap_or_else(|| "-".to_string()),
+                if restored {
+                    " restored_previous_sessionid=yes"
+                } else {
+                    ""
+                },
             );
             WebLoginOutcome {
                 new_session,
@@ -409,6 +466,7 @@ async fn post_yt_web_login(ctx: &Ctx, body: Vec<u8>) -> WebLoginOutcome {
             }
         }
         Err(e) => {
+            let _ = yt_restore_session_cookie(ctx, &saved_sid);
             let now = now_ms();
             let after: Option<SessionSnap> = http::jar_of(ctx, Platform::Yuketang)
                 .lock()
@@ -477,30 +535,41 @@ async fn renew_yuketang_session_ex(ctx: &Ctx, force: bool) -> bool {
     };
     let outcome = post_yt_web_login(ctx, body_bytes).await;
     yt_log(ctx, &outcome.summary);
-    if outcome.new_session && yuketang_logged_in(ctx).await {
-        clear_renew_failure();
-        let ttl = outcome.ttl_secs.unwrap_or(-1);
-        let long_lived = outcome
-            .ttl_secs
-            .map(|s| s >= YT_LONG_SESSION_TTL_SECS / 2)
-            .unwrap_or(false);
-        yt_log(
-            ctx,
-            &format!(
-                "renew verified: /pc/web_login issued new sessionid (ttl={}s long_lived={})",
-                ttl,
-                if long_lived { "yes" } else { "no" }
-            ),
-        );
-        return true;
-    }
-    record_renew_failure(fp, now_ms());
     if outcome.new_session {
+        let probe = yuketang_session_probe(ctx).await;
+        if probe != YtSessionProbe::Invalid {
+            // Valid：确认成功；Unavailable：新 sessionid 已下发，但验证请求遇到网络/5xx，
+            // 不应把刚拿到的新会话判失败（下次检查会确认）。
+            clear_renew_failure();
+            let ttl = outcome.ttl_secs.unwrap_or(-1);
+            let long_lived = outcome
+                .ttl_secs
+                .map(|s| s >= YT_LONG_SESSION_TTL_SECS / 2)
+                .unwrap_or(false);
+            yt_log(
+                ctx,
+                &format!(
+                    "renew verified: /pc/web_login issued new sessionid (ttl={}s long_lived={} verify={})",
+                    ttl,
+                    if long_lived { "yes" } else { "no" },
+                    if probe == YtSessionProbe::Valid {
+                        "ok"
+                    } else {
+                        "inconclusive"
+                    }
+                ),
+            );
+            save_yt_last_refresh_attempt(&yt_session_meta_path(ctx), now_ms());
+            return true;
+        }
+        record_renew_failure(fp, now_ms());
         yt_log(
             ctx,
             "renew failed: new sessionid issued but userinfo verification failed",
         );
+        return false;
     }
+    record_renew_failure(fp, now_ms());
     false
 }
 
@@ -550,22 +619,59 @@ async fn establish_yt_session_after_login(ctx: &Ctx, response: &Value) -> bool {
     false
 }
 
+/// 会话仍有效且距上次刷新尝试超过间隔时，用保存的 UserID/Auth 调 `/pc/web_login`
+/// 主动轮换新的长期 sessionid；失败时 `post_yt_web_login` 会恢复旧 sessionid，不影响当前登录。
+async fn maybe_proactive_yt_refresh(ctx: &Ctx) {
+    if load_yt_renew(ctx).is_none() {
+        return;
+    }
+    let path = yt_session_meta_path(ctx);
+    let now = now_ms();
+    if !proactive_refresh_due(load_yt_last_refresh_attempt(&path), now) {
+        return;
+    }
+    // 先记录尝试时间：即使失败也 6 小时后再试，避免每次保活都重复请求 /pc/web_login。
+    save_yt_last_refresh_attempt(&path, now);
+    yt_log(ctx, "proactive refresh: rotating long-lived session via /pc/web_login");
+    if renew_yuketang_session_ex(ctx, true).await {
+        yt_log(ctx, "proactive refresh ok: long-lived session refreshed");
+    } else {
+        yt_log(ctx, "proactive refresh failed; keeping current session");
+    }
+}
+
 /// 雨课堂登录态预检（同步前 / 保活心跳 / 点登录时调用）：
-/// sessionid 有效直接返回；失效或缺失时用保存的 UserID/Auth 免扫码换新 sessionid 再校验。
-pub async fn yuketang_ensure_logged_in(ctx: &Ctx) -> bool {
+/// - `Valid`：sessionid 探测有效；顺带在到期间隔时主动用 Auth 轮换长期会话。
+/// - `Unavailable`：本地有 sessionid 但网络/服务端异常导致暂时无法确认，保留登录态与 Cookie。
+/// - `Invalid`：确认失效或缺失，尝试用保存的 UserID/Auth 免扫码换新 sessionid 再校验。
+/// 只有明确 401/403（或明确未登录错误码）才认定登录失效并触发续期。
+pub async fn yuketang_auth_state(ctx: &Ctx) -> YtSessionProbe {
     let _guard = ctx.yt_auth_lock.lock().await;
     let has_sid = http::jar_of(ctx, Platform::Yuketang)
         .lock()
         .map(|j| j.has_live_cookie(YT_USERINFO_URL, "sessionid"))
         .unwrap_or(false);
-    if has_sid && yuketang_logged_in(ctx).await {
-        return true;
+    if has_sid {
+        match yuketang_session_probe(ctx).await {
+            YtSessionProbe::Valid => {
+                maybe_proactive_yt_refresh(ctx).await;
+                return YtSessionProbe::Valid;
+            }
+            YtSessionProbe::Unavailable => {
+                yt_log(
+                    ctx,
+                    "session check unavailable (network/server/parse); keeping existing session",
+                );
+                return YtSessionProbe::Unavailable;
+            }
+            YtSessionProbe::Invalid => {}
+        }
     }
     if load_yt_renew(ctx).is_none() {
         if has_sid {
             yt_log(ctx, "session check failed and no saved UserID/Auth (scan required)");
         }
-        return false;
+        return YtSessionProbe::Invalid;
     }
     yt_log(
         ctx,
@@ -578,15 +684,20 @@ pub async fn yuketang_ensure_logged_in(ctx: &Ctx) -> bool {
     let ok = renew_yuketang_session(ctx).await;
     if ok {
         yt_log(ctx, "session renewed successfully (no QR scan needed)");
+        YtSessionProbe::Valid
     } else {
         yt_log(ctx, "renew failed (no sessionid or verification failed)");
+        YtSessionProbe::Invalid
     }
-    ok
 }
 
-/// 会话保活心跳：发一次轻量已授权请求续滑动窗口；失效则自动用 Auth 续期。
+pub async fn yuketang_ensure_logged_in(ctx: &Ctx) -> bool {
+    yuketang_auth_state(ctx).await == YtSessionProbe::Valid
+}
+
+/// 会话保活心跳：探测登录态并触发定时主动轮换；失效则自动用 Auth 续期。
 pub async fn yuketang_keepalive(ctx: &Ctx) {
-    let _ = yuketang_ensure_logged_in(ctx).await;
+    let _ = yuketang_auth_state(ctx).await;
 }
 
 fn get_session(ctx: &Ctx, platform: &str) -> Option<LoginSession> {
@@ -982,7 +1093,48 @@ pub fn stop(ctx: &Ctx, platform: &str) -> Value {
 // 登录态探测（供 sync 复用）
 // ------------------------------------------------------------------
 
-pub async fn yuketang_logged_in(ctx: &Ctx) -> bool {
+/// userinfo 探测结果：明确区分「登录失效」和「暂时探测不了」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YtSessionProbe {
+    Valid,
+    /// 服务端明确判定会话不存在/未登录（401/403 或对应错误码）。
+    Invalid,
+    /// 网络错误、超时、429/5xx、非 JSON/接口异常：不能据此清除登录态。
+    Unavailable,
+}
+
+/// 纯函数分类便于单测：过期 sessionid 访问 userinfo 实测返回
+/// HTTP 401 + `{"errcode":401000,"errmsg":"Session not exists"}`。
+fn classify_yt_userinfo(status: u16, body: &[u8]) -> YtSessionProbe {
+    if status == 401 || status == 403 {
+        return YtSessionProbe::Invalid;
+    }
+    if status == 429 || status >= 500 || status != 200 {
+        return YtSessionProbe::Unavailable;
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(j) => {
+            if j.get("data")
+                .and_then(|d| d.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            {
+                YtSessionProbe::Valid
+            } else if matches!(
+                j.get("errcode").and_then(|x| x.as_i64()),
+                Some(401) | Some(403) | Some(401000)
+            ) {
+                YtSessionProbe::Invalid
+            } else {
+                // 200 但没有用户信息（例如接口变更/风控校验页），先保留现有会话
+                YtSessionProbe::Unavailable
+            }
+        }
+        Err(_) => YtSessionProbe::Unavailable,
+    }
+}
+
+pub async fn yuketang_session_probe(ctx: &Ctx) -> YtSessionProbe {
     match http::request(
         ctx,
         Platform::Yuketang,
@@ -993,21 +1145,13 @@ pub async fn yuketang_logged_in(ctx: &Ctx) -> bool {
     )
     .await
     {
-        Ok(r) => {
-            if r.status != 200 {
-                return false;
-            }
-            match r.json() {
-                Ok(j) => j
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false),
-                Err(_) => false,
-            }
-        }
-        Err(_) => false,
+        Ok(r) => classify_yt_userinfo(r.status, &r.body),
+        Err(_) => YtSessionProbe::Unavailable,
     }
+}
+
+pub async fn yuketang_logged_in(ctx: &Ctx) -> bool {
+    yuketang_session_probe(ctx).await == YtSessionProbe::Valid
 }
 
 pub async fn yuketang_nickname(ctx: &Ctx) -> Option<String> {
@@ -1067,6 +1211,59 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn userinfo_probe_distinguishes_invalid_from_transient_failures() {
+        // 过期会话的真实响应：401 + errcode 401000
+        assert_eq!(
+            classify_yt_userinfo(401, br#"{"errcode":401000,"errmsg":"Session not exists"}"#),
+            YtSessionProbe::Invalid
+        );
+        assert_eq!(classify_yt_userinfo(403, b""), YtSessionProbe::Invalid);
+        assert_eq!(
+            classify_yt_userinfo(200, br#"{"errcode":401000,"errmsg":"Session not exists"}"#),
+            YtSessionProbe::Invalid
+        );
+        // 正常响应：data 数组非空
+        assert_eq!(
+            classify_yt_userinfo(200, br#"{"errcode":0,"data":[{"name":"fixture"}]}"#),
+            YtSessionProbe::Valid
+        );
+        // 网络/服务端异常、限流、HTML 挑战页、200 空 data 都只能算暂时不可用，
+        // 不能触发续期更不能清除现有 sessionid
+        assert_eq!(classify_yt_userinfo(500, b"oops"), YtSessionProbe::Unavailable);
+        assert_eq!(classify_yt_userinfo(502, b""), YtSessionProbe::Unavailable);
+        assert_eq!(classify_yt_userinfo(429, b"slow down"), YtSessionProbe::Unavailable);
+        assert_eq!(classify_yt_userinfo(404, b"not found"), YtSessionProbe::Unavailable);
+        assert_eq!(
+            classify_yt_userinfo(200, b"<html>challenge</html>"),
+            YtSessionProbe::Unavailable
+        );
+        assert_eq!(
+            classify_yt_userinfo(200, br#"{"errcode":0,"data":[]}"#),
+            YtSessionProbe::Unavailable
+        );
+        assert_eq!(
+            classify_yt_userinfo(200, br#"{"errcode":500,"errmsg":"server busy"}"#),
+            YtSessionProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn proactive_refresh_is_due_after_interval_and_resists_clock_rollback() {
+        let t0 = 1_700_000_000_000;
+        assert!(proactive_refresh_due(0, t0));
+        assert!(!proactive_refresh_due(t0, t0 + 60_000));
+        assert!(!proactive_refresh_due(
+            t0,
+            t0 + YT_PROACTIVE_REFRESH_INTERVAL_MS - 1
+        ));
+        assert!(proactive_refresh_due(
+            t0,
+            t0 + YT_PROACTIVE_REFRESH_INTERVAL_MS
+        ));
+        assert!(proactive_refresh_due(t0 + 60_000, t0));
+    }
 
     #[test]
     fn extracts_login_renew_credentials() {

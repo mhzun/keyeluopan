@@ -161,6 +161,40 @@ impl CookieJar {
             .map(|c| (c.value.clone(), c.expires))
     }
 
+    /// 备份指定名字的全部 Cookie（含过期元数据），供失败续期后恢复。
+    /// 只保存在内存中，不写日志、不暴露 value。
+    pub fn snapshot_named(&self, name: &str) -> Vec<StoredCookie> {
+        self.cookies
+            .iter()
+            .filter(|c| c.name == name)
+            .cloned()
+            .collect()
+    }
+
+    /// 用备份恢复指定名字的 Cookie（替换当前同名项并原子落盘）。
+    /// 返回是否确实发生了恢复；备份为空或当前已与备份一致时不做改动。
+    pub fn restore_named(&mut self, name: &str, saved: &[StoredCookie]) -> bool {
+        if saved.is_empty() {
+            return false;
+        }
+        let before = self.snapshot_named(name);
+        let same = before.len() == saved.len()
+            && before.iter().zip(saved.iter()).all(|(a, b)| {
+                a.value == b.value
+                    && a.domain == b.domain
+                    && a.path == b.path
+                    && a.expires == b.expires
+                    && a.host_only == b.host_only
+            });
+        if same {
+            return false;
+        }
+        self.cookies.retain(|c| c.name != name);
+        self.cookies.extend(saved.iter().cloned());
+        self.save();
+        true
+    }
+
     fn domain_variants_overlap(a: &str, b: &str) -> bool {
         let a = a.trim_start_matches('.').to_ascii_lowercase();
         let b = b.trim_start_matches('.').to_ascii_lowercase();
@@ -432,6 +466,38 @@ mod tests {
         // 过期 cookie 不算 live 快照
         jar.cookies[0].expires = Some(now_ms() - 1000);
         assert!(jar.live_cookie_snapshot(url, "sessionid").is_none());
+    }
+
+    #[test]
+    fn restore_named_undoes_failed_renew_deletion() {
+        let mut jar = tmp_jar("restore");
+        let url = "https://www.yuketang.cn/v2/api/web/userinfo";
+        jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=fixture-live; Path=/; Max-Age=1209600; Secure; HttpOnly"]),
+        );
+        let saved = jar.snapshot_named("sessionid");
+        assert_eq!(saved.len(), 1);
+
+        // 失败的 /pc/web_login 会回 Set-Cookie 删除 sessionid
+        let changes = jar.store_from_response(
+            url,
+            &set_cookie_headers(&["sessionid=; Path=/; Max-Age=0; Secure; HttpOnly"]),
+        );
+        assert_eq!(changes[0].action, "delete");
+        assert!(!jar.has_live_cookie(url, "sessionid"));
+
+        assert!(jar.restore_named("sessionid", &saved));
+        assert_eq!(count_name(&jar.cookies, "sessionid"), 1);
+        assert_eq!(jar.header_for(url).unwrap(), "sessionid=fixture-live");
+        // 恢复也必须落盘，重启后登录态还在
+        let reloaded = CookieJar::load(jar.path.clone());
+        assert_eq!(reloaded.header_for(url).unwrap(), "sessionid=fixture-live");
+        // 已一致时不重复写
+        assert!(!jar.restore_named("sessionid", &saved));
+        // 空备份绝不把现有 cookie 清掉
+        assert!(!jar.restore_named("sessionid", &[]));
+        assert_eq!(jar.header_for(url).unwrap(), "sessionid=fixture-live");
     }
 
     #[test]

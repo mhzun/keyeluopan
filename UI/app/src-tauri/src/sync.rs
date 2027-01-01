@@ -2461,9 +2461,21 @@ async fn sync_one_platform(
         }
     };
     let label = match plat { Platform::Yuketang => "雨课堂", Platform::Chaoxing => "学习通" };
-    // 登录态预检：未登录时先尝试用保存的 Auth 免扫码续期；仍失败才标记 login_required
+    // 登录态预检：未登录时先尝试用保存的 Auth 免扫码续期；仍失败才标记 login_required。
+    // 雨课堂网络/服务端异常导致暂时无法确认时保留旧数据并报普通错误，不误报「请扫码登录」。
     let logged_in = match plat {
-        Platform::Yuketang => crate::login::yuketang_ensure_logged_in(&ctx).await,
+        Platform::Yuketang => match crate::login::yuketang_auth_state(&ctx).await {
+            crate::login::YtSessionProbe::Valid => true,
+            crate::login::YtSessionProbe::Unavailable => {
+                let msg = "雨课堂暂时无法连接或验证登录状态，登录态已保留，请稍后重试".to_string();
+                return PlatformSyncResult {
+                    key: p,
+                    result: make_result(false, "error", 0, vec![msg.clone()], &msg),
+                    outcome: None,
+                };
+            }
+            crate::login::YtSessionProbe::Invalid => false,
+        },
         Platform::Chaoxing => crate::login::chaoxing_logged_in(&ctx).await,
     };
     if !logged_in {
